@@ -32,9 +32,13 @@ export default function OutfitsPanel({ character, onCharacterChange, onOpenModel
         {error && <p role="alert">{error}</p>}
         <div className="appearance-grid">
             {character.outfits.map(outfit => <AppearanceCard key={outfit.id} name={outfit.name} imageUrl={outfit.imageUrl}
-                selected={outfit.id === character.activeOutfit} disabled={busy || !outfit.available}
+                selected={outfit.id === character.activeOutfit} disabled={busy} selectDisabled={!outfit.available}
                 onSelect={() => perform(() => apiJson(`${base}/${outfit.id}/select`, { method: 'POST' }))}
-                onUpload={file => upload(`${base}/${outfit.id}/image`, 'image', file)} onError={setError} />)}
+                onUpload={file => upload(`${base}/${outfit.id}/image`, 'image', file)} onError={setError}
+                onRename={name => perform(() => apiJson(`${base}/${outfit.id}`, { method: 'PATCH', body: JSON.stringify({ name }) }))}
+                onRemove={() => perform(() => apiJson(`${base}/${outfit.id}`, { method: 'DELETE' }))}
+                removeDisabled={outfit.id === 'default'} removeReason={outfit.id === 'default' ? 'The original outfit is required.' : undefined}
+                removeMessage={`Remove "${outfit.name}" and its outfit files?`} />)}
         </div>
         {character.outfits.some(outfit => !outfit.available) && <p className="settings-note">Some outfit model files are missing.</p>}
         <label className="settings-label" htmlFor="new-outfit-name">Outfit name</label>

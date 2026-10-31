@@ -61,6 +61,35 @@ test('missing outfit files fall back to the original model; IDs and image metada
     assert.equal(characters.readCharacter(character.id).outfits[0].imageUrl,null);
 });
 
+test('outfit rename and removal persist without changing companion identity, voice or other outfits', t => {
+    const {characters,character,settings,add,charactersDir}=fixture(t);
+    const winter=add(), formal=add('Formal');
+    characters.selectOutfit(character.id,winter);
+    const before=characters.readCharacter(character.id);
+    const renamed=characters.updateOutfit(character.id,winter,{name:'  Snow day  '});
+    assert.equal(renamed.activeOutfit,winter);
+    assert.equal(renamed.modelUrl,before.modelUrl);
+    assert.equal(renamed.outfits.find(outfit=>outfit.id===winter).name,'Snow day');
+    assert.throws(()=>characters.updateOutfit(character.id,winter,{name:'   '}),{status:400});
+    assert.equal(characters.readCharacter(character.id).outfits.find(outfit=>outfit.id===winter).name,'Snow day');
+    const updated=characters.removeOutfit(character.id,winter);
+    assert.equal(updated.activeOutfit,'default');
+    assert.equal(updated.modelUrl,character.modelUrl);
+    assert.deepEqual(updated.outfits.map(outfit=>outfit.id),['default',formal]);
+    assert.equal(updated.personality,character.personality);
+    assert.deepEqual(updated.voice,character.voice);
+    assert.equal(settings.getSettings().character.activeOutfit,'default');
+    assert.equal(fs.existsSync(characters.outfitDirectoryFor(character.id,winter)),false);
+    assert.equal(fs.existsSync(path.join(characters.outfitDirectoryFor(character.id,formal),'model.vrm')),true);
+    assert.equal(fs.readFileSync(path.join(charactersDir,'base.vrm'),'utf8'),'original-model');
+    assert.throws(()=>characters.removeOutfit(character.id,'../outside'),{status:400});
+    assert.throws(()=>characters.removeOutfit(character.id,winter),{status:400});
+    fs.rmSync(characters.outfitDirectoryFor(character.id,formal),{recursive:true});
+    assert.equal(characters.updateOutfit(character.id,formal,{name:'Missing model'}).outfits[1].available,false);
+    assert.equal(characters.removeOutfit(character.id,formal).outfits.length,1);
+    assert.throws(()=>characters.removeOutfit(character.id,'default'),{status:400});
+});
+
 test('AI tools change only the active companion and issue the existing UI event without disturbing chat', async t => {
     const {characters,character,settings,add}=fixture(t);const id=add();
     const tools=createOutfitTools({characters,getSettings:settings.getSettings});
@@ -79,9 +108,9 @@ test('AI tools change only the active companion and issue the existing UI event 
     assert.equal(characters.readCharacter(character.id).activeOutfit,id);
 });
 
-test('multipart VRMs and both thumbnail types save and reload, while invalid files leave profiles intact', async t => {
-    const {characters,character,charactersDir}=fixture(t);
-    const app=express();app.use(express.json());app.use(require('../server/routes/outfits').makeRouter({characters}));
+test('multipart VRMs, thumbnails and card actions save and reload, while invalid requests leave profiles intact', async t => {
+    const {characters,character,charactersDir,settings}=fixture(t);
+    const app=express();app.use(express.json());app.use(require('../server/routes/outfits').makeRouter({characters,settings}));
     const server=app.listen(0,'127.0.0.1');await new Promise(resolve=>server.once('listening',resolve));
     t.after(()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections();}));
     const base=`http://127.0.0.1:${server.address().port}/characters/${character.id}`;
@@ -112,4 +141,23 @@ test('multipart VRMs and both thumbnail types save and reload, while invalid fil
     assert.equal((await upload(`${base}/outfits/upload`,'vrm',Buffer.from('bad'),'bad.exe')).status,400);
     assert.equal((await fetch(`${base}/outfits/${randomUUID()}/select`,{method:'POST'})).status,400);
     assert.equal((await fetch(base.replace(character.id,randomUUID())+'/outfits')).status,404);
+    const renamed=await fetch(`${base}/outfits/${outfit.id}`,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'Evening'})});
+    assert.equal(renamed.status,200);
+    assert.equal((await renamed.json()).character.outfits.find(item=>item.id===outfit.id).name,'Evening');
+    assert.equal((await fetch(`${base}/outfits/default`,{method:'DELETE'})).status,200);
+    const trashUrl=base.slice(0,base.indexOf('/characters/'))+'/character-trash';
+    const trash=await(await fetch(trashUrl)).json();
+    assert.equal(trash.items[0].outfitId,'default');
+    assert.equal((await fetch(`${trashUrl}/${trash.items[0].id}/restore`,{method:'POST'})).status,200);
+    const removed=await fetch(`${base}/outfits/${outfit.id}`,{method:'DELETE'});
+    assert.equal(removed.status,200);
+    assert.equal((await removed.json()).character.activeOutfit,'default');
+    assert.equal(fs.existsSync(characters.outfitDirectoryFor(character.id,outfit.id)),false);
+    assert.equal((await fetch(base.replace(character.id,'base.vrm'),{method:'DELETE'})).status,409);
+    const removedCharacter=await fetch(base,{method:'DELETE'});
+    assert.equal(removedCharacter.status,200);
+    const removal=await removedCharacter.json();
+    assert.equal(removal.settings.currentCharacter,'base.vrm');
+    assert.deepEqual(removal.characters.map(item=>item.id),['base.vrm']);
+    assert.equal(fs.existsSync(characters.directoryFor(character.id)),false);
 });

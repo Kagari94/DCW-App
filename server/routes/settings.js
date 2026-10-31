@@ -23,7 +23,7 @@ router.get('/settings', (req, res) => {
     res.json(getSettings());
 });
 
-router.post('/settings', (req, res) => {
+router.post('/settings', async (req, res) => {
     if (req.body.fileAccess?.rootPath) {
         const candidate = req.body.fileAccess.rootPath;
         if (!fs.existsSync(candidate) || !fs.statSync(candidate).isDirectory()) {
@@ -33,7 +33,8 @@ router.post('/settings', (req, res) => {
 
     try {
         const before = getSettings();
-        const updated = updateSettings(req.body);
+        const updated = await require('../lib/pocketTtsSettings').savePocketSettings(req.body,
+            { getSettings, updateSettings, service: req.app.locals.localVoice });
         if (req.body.stockMonitor) {
             require('../lib/stocks/service').getStockService().changed();
             require('../lib/heartbeat/registry').refreshHeartbeat('stock-monitor');
@@ -110,6 +111,15 @@ router.get('/characters', (req, res) => {
         console.error('❌ Failed to list characters:', error.message);
         res.status(500).json({ error: 'Could not list characters.', characters: [] });
     }
+});
+
+router.post('/characters/prepared', (req, res) => {
+    try {
+        const existing = listCharacters().find(c => c.preparedKey === req.body.preparedKey);
+        if (existing) return res.status(409).json({ error:'This model already has a personality profile.' });
+        const character = createCharacter({preparedKey:req.body.preparedKey, name:req.body.name, personality:req.body.personality || '', voice:voiceFromSettings(getSettings())});
+        res.status(201).json({character});
+    } catch (error) { res.status(error.status || 500).json({error:error.message}); }
 });
 
 router.post('/characters/from-existing', (req, res) => {

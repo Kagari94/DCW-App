@@ -49,11 +49,12 @@ test('outbound greetings retain companion context without tool schemas; requests
     assert.match(bodies[0].messages[0].content, /Known user: Alex/);
     assert.deepEqual(messages, original);
     await runWithTools([...original.slice(0, 1), { role: 'user', content: 'Hello, what is the weather?' }], config);
-    assert.deepEqual(bodies[1].tools, definitions);
+    assert.deepEqual(bodies[1].tools.find(tool => tool.function.name === 'get_weather'), definitions[0]);
+    assert.ok(bodies[1].tools.some(tool => tool.function.name === 'set_working_context'));
     await runWithTools([...original, { role: 'assistant', content: null, tool_calls: [
         { id: 'weather-1', type: 'function', function: { name: 'get_weather', arguments: '{}' } },
     ] }, { role: 'tool', tool_call_id: 'weather-1', content: 'Sunny' }], config);
-    assert.deepEqual(bodies[2].tools, definitions);
+    assert.deepEqual(bodies[2].tools.find(tool => tool.function.name === 'get_weather'), definitions[0]);
     const greeting = requestContextStats(bodies[0]), normal = requestContextStats(bodies[1]);
     assert.equal(greeting.toolBytes, 0);
     assert.ok(normal.toolBytes > 30000);

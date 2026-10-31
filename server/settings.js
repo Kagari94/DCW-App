@@ -48,6 +48,7 @@ function deriveModelConfig(llm) {
 
 function baseSeed() {
     return {
+        automation: require('./lib/harness/settings').DEFAULTS,
         llm: {
             provider: 'lmstudio',
             providers: {
@@ -99,6 +100,7 @@ function baseSeed() {
             baseUrl: 'http://localhost:8000',
             voice: '',
             streaming: false,
+            quantization: 'full',
         },
         webSearch: {
             provider: 'searxng', // self-hosted, no key/card needed — see web.js
@@ -126,6 +128,7 @@ function createSettingsStore({ settingsPath = SETTINGS_PATH, characters = charac
         const overrides = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
         const seed = baseSeed();
         const settings = { ...defaults, ...seed, ...overrides };
+        settings.pocketTts = { ...seed.pocketTts, ...overrides.pocketTts };
         settings.stockMonitor = require('./lib/stocks/config').validateMonitor(overrides.stockMonitor);
         let character = null;
         try { character = readCharacter(settings.currentCharacter); }
@@ -137,6 +140,9 @@ function createSettingsStore({ settingsPath = SETTINGS_PATH, characters = charac
         ensureSettingsFile();
         const current = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
         let merged = { ...current, ...partial };
+        if (Object.prototype.hasOwnProperty.call(partial, 'automation')) {
+            merged.automation = require('./lib/harness/settings').validate(partial.automation, current.automation);
+        }
         if (Object.prototype.hasOwnProperty.call(partial, 'stockMonitor')) {
             merged.stockMonitor = require('./lib/stocks/config').validateMonitor(current.stockMonitor, partial.stockMonitor);
         }
@@ -151,6 +157,10 @@ function createSettingsStore({ settingsPath = SETTINGS_PATH, characters = charac
             if (partial.llm.providers) {
                 const mergedProviders = { ...(current.llm?.providers || {}) };
                 for (const key of Object.keys(partial.llm.providers)) {
+                    const patch = partial.llm.providers[key];
+                    if (Object.prototype.hasOwnProperty.call(patch, 'openRouter')) {
+                        patch.openRouter = require('./lib/openRouterTuning').validateTuning(patch.openRouter);
+                    }
                     mergedProviders[key] = {
                         ...(current.llm?.providers?.[key] || {}),
                         ...partial.llm.providers[key],
@@ -170,6 +180,7 @@ function createSettingsStore({ settingsPath = SETTINGS_PATH, characters = charac
         }
         if (partial.pocketTts) {
             merged.pocketTts = { ...(current.pocketTts || {}), ...partial.pocketTts };
+            require('./lib/pocketTtsPrecision').precision(merged);
         }
 
         // A profile owns its voice. Keep the legacy global voice as the fallback
@@ -196,7 +207,25 @@ function createSettingsStore({ settingsPath = SETTINGS_PATH, characters = charac
         return getSettings();
     }
 
-    return { getSettings, updateSettings };
+    function removeCharacter(id) {
+        const current = getSettings();
+        const selected = current.currentCharacter === id;
+        if (selected) {
+            const remaining = characters.listCharacters().filter(character => character.id !== id);
+            const next = remaining.find(character => !character.legacy) || remaining[0];
+            // Save the fallback first so a failed settings write cannot delete the
+            // selected companion and leave a dangling selection.
+            updateSettings({ currentCharacter: next?.id || null });
+        }
+        try { characters.removeCharacter(id); }
+        catch (error) {
+            if (selected) updateSettings({ currentCharacter: id });
+            throw error;
+        }
+        return getSettings();
+    }
+
+    return { getSettings, updateSettings, removeCharacter };
 }
 
 module.exports = { ...createSettingsStore(), createSettingsStore };

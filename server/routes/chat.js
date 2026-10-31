@@ -2,6 +2,8 @@
 // server/routes/chat.js — LM Studio chat completions, per-conversation
 // ============================================
 const express = require('express');
+const { keepAlive } = require('../lib/streamKeepalive');
+const { nativeAppearance } = require('../lib/nativeAppearance');
 const { validateConversationId } = require('../conversations');
 const { withConversationLock } = require('../lib/conversationLock');
 const { pendingToolCalls } = require('../lib/toolLoop');
@@ -14,12 +16,39 @@ function conversationMatchesCharacter(conversation, selected) {
     return !selected || selected.toLowerCase().endsWith('.vrm');
 }
 
+function executionEngine(req, config, pending) {
+    const engine = req.body.executionEngine || pending?.executionEngine || 'classic';
+    if (!['classic', 'harness'].includes(engine)) throw Object.assign(new Error('Unknown chat engine.'), { status: 400 });
+    if (config.automation?.enabled === false) return 'classic';
+    if (engine === 'harness' && !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress))
+        throw Object.assign(new Error('Automation console access is available on the local machine only.'), { status: 403 });
+    return config.automation?.enabled === false ? 'classic' : engine;
+}
+
+function streamLifetime(res) {
+    const controller = new AbortController();
+    res.once('close', () => { if (!res.writableEnded) controller.abort(); });
+    return controller.signal;
+}
+
+function preserveInterrupted(conversation, start, stopped) {
+    if (!stopped && !conversation.messages.slice(start).some(item => item.role === 'tool')) return false;
+    for (const call of pendingToolCalls(conversation.messages)) conversation.messages.push({
+        role: 'tool', tool_call_id: call.id,
+        content: JSON.stringify({ error: 'Task interrupted; this call did not report a final result. Check existing work before retrying.' }),
+    });
+    conversation.messages.push({ role: 'assistant', content: stopped ? 'Task stopped.' :
+        'The task was interrupted. Completed tool results and workspace files have been preserved.', interrupted: true });
+    delete conversation.pendingTurn;
+    return true;
+}
+
 function makeRouter({
     store = require('../conversations'),
     getSettings = require('../settings').getSettings,
     runWithTools = require('../lib/toolCallLoop').runWithTools,
     memory = require('../lib/memory'),
-    systemPrompt = readSystemPrompt(),
+    systemPrompt = readSystemPrompt,
 } = {}) {
     const { listConversations, loadConversation, saveConversation, createConversation,
         deleteConversation, maybeSetTitle } = { ...require('../conversations'), ...store };
@@ -37,6 +66,7 @@ function makeRouter({
     }
 
     const router = express.Router();
+    const currentPrompt = () => typeof systemPrompt === 'function' ? systemPrompt() : systemPrompt;
 
 
     // Finalize the previous conversation when the user switches away.
@@ -52,7 +82,7 @@ function makeRouter({
         if (Object.prototype.hasOwnProperty.call(req.body || {}, 'characterId') && req.body.characterId !== selected) {
             return res.status(409).json({ error: 'Selected companion changed. Try again.' });
         }
-        const conversation = createConversation(systemPrompt, selected);
+        const conversation = createConversation(currentPrompt(), selected);
         res.json(conversation);
     });
 
@@ -77,7 +107,8 @@ function makeRouter({
 
     // Both entrypoints complete a reply or persist a pending screen capture.
     async function runTurnAndRespond({ conversation, toolConfig, sendEvent, CONFIG, messageCountBeforeThisTurn, userTextForMemoryJobs }) {
-        const { message: finalMessage, uiEvents, needsScreenFrame } = await runWithTools(
+        toolConfig.onEvent = sendEvent;
+        const { message: finalMessage, uiEvents, needsScreenFrame, generatedFiles: runtimeFiles } = await runWithTools(
             conversation.messages,
             toolConfig,
             (delta) => sendEvent({ type: 'delta', content: delta }),
@@ -93,6 +124,8 @@ function makeRouter({
                 memoryContext: toolConfig.memoryContext, memoryRevision: toolConfig.memoryRevision, userText: userTextForMemoryJobs,
                 toolCallId: needsScreenFrame.toolCallId,
                 uiEvents: [...(conversation.pendingTurn?.uiEvents || []), ...(uiEvents || [])],
+                nativeAppearance: toolConfig.nativeAppearance,
+                executionEngine: toolConfig.executionEngine,
                 messageStart: conversation.pendingTurn?.messageStart ?? messageCountBeforeThisTurn,
             };
             saveConversation(conversation);
@@ -105,12 +138,13 @@ function makeRouter({
         // conversation.messages, since the loop mutates it in place. Scan just the
         // new slice for any generated-document markers, same as before.
         const toolTurns = conversation.messages.slice(conversation.pendingTurn?.messageStart ?? messageCountBeforeThisTurn);
-        const generatedFiles = [];
+        const generatedFiles = [...(runtimeFiles || [])];
         for (const turn of toolTurns) {
             if (turn.role !== 'tool') continue;
             try {
                 const parsed = JSON.parse(turn.content);
-                if (parsed?.generatedFile) generatedFiles.push(parsed.generatedFile);
+                if (parsed?.generatedFile && !generatedFiles.some(file => file.storedFilename === parsed.generatedFile.storedFilename))
+                    generatedFiles.push(parsed.generatedFile);
             } catch { /* not JSON or no generatedFile — ignore */ }
         }
 
@@ -176,6 +210,8 @@ function makeRouter({
         if (conversation.pendingTurn) {
             return res.status(409).json({ error: 'Finish the pending screen capture before sending another message.' });
         }
+        const engine = executionEngine(req, CONFIG);
+        const signal = streamLifetime(res);
 
         // If the previous request was for a different conversation, that one is
         // being left now — finalize its summary in the background so it becomes
@@ -190,12 +226,15 @@ function makeRouter({
         // these headers go out, HTTP status codes can no longer change, so any
         // failure below (unreachable LM Studio, bad model name, etc.) has to be
         // reported as an inline {type:'error'} event instead of a 4xx/5xx.
+        const previousSystemMessage = conversation.messages[0];
+        conversation.messages[0] = { role: 'system', content: currentPrompt() };
         res.setHeader('Content-Type', 'application/x-ndjson');
         res.setHeader('Cache-Control', 'no-cache');
         if (res.flushHeaders) res.flushHeaders();
+        keepAlive(res);
 
         function sendEvent(event) {
-            res.write(JSON.stringify(event) + '\n');
+            if (!res.destroyed && !res.writableEnded) res.write(JSON.stringify(event) + '\n');
         }
 
         if (CONFIG.DEBUG) {
@@ -224,7 +263,10 @@ function makeRouter({
             // on its own. tools/handlers/screen.js reads this to decide whether
             // view_screen can actually be fulfilled.
             const toolConfig = { ...CONFIG, characterId: conversation.characterId || CONFIG.currentCharacter,
-                conversationId, memoryContext, memoryRevision: memory.getMemoryRevision?.(), screenSessionActive: Boolean(screenSessionActive) };
+                executionEngine: engine, signal,
+                conversationId, memoryContext, memoryRevision: memory.getMemoryRevision?.(),
+                nativeAppearance: nativeAppearance(req.body.nativeAppearance ?? conversation.pendingTurn?.nativeAppearance, CONFIG.character),
+                screenSessionActive: Boolean(screenSessionActive) };
 
             await runTurnAndRespond({
                 conversation,
@@ -242,7 +284,12 @@ function makeRouter({
                 console.error('Response:', error.response?.data);
             }
 
-            conversation.messages.length = messageCountBeforeThisTurn;
+            if (engine !== 'harness' || !preserveInterrupted(conversation, messageCountBeforeThisTurn, signal.aborted)) {
+                conversation.messages.length = messageCountBeforeThisTurn;
+                // A failed turn rolls back the prompt refresh too. Tool results
+                // retained after an interruption keep their actual prompt context.
+                conversation.messages[0] = previousSystemMessage;
+            }
             saveConversation(conversation);
 
             let errorMsg = `⚠️ AI Error: ${error.message}`;
@@ -280,13 +327,18 @@ function makeRouter({
         if (!pendingCall) {
             return res.status(409).json({ error: 'No matching pending tool call on this conversation — it may have already been resolved.' });
         }
+        const engine = executionEngine(req, CONFIG, conversation.pendingTurn);
+        const signal = streamLifetime(res);
 
+        const previousSystemMessage = conversation.messages[0];
+        conversation.messages[0] = { role: 'system', content: currentPrompt() };
         res.setHeader('Content-Type', 'application/x-ndjson');
         res.setHeader('Cache-Control', 'no-cache');
         if (res.flushHeaders) res.flushHeaders();
+        keepAlive(res);
 
         function sendEvent(event) {
-            res.write(JSON.stringify(event) + '\n');
+            if (!res.destroyed && !res.writableEnded) res.write(JSON.stringify(event) + '\n');
         }
 
         const messageCountBeforeThisTurn = conversation.messages.length;
@@ -315,7 +367,10 @@ function makeRouter({
                 ? pendingTurn.memoryContext
                 : await buildMemoryContext(pendingTurn?.userText || '', conversationId, { characterId: conversation.characterId });
             const toolConfig = { ...CONFIG, characterId: conversation.characterId || CONFIG.currentCharacter,
-                conversationId, memoryContext, memoryRevision: memory.getMemoryRevision?.(), screenSessionActive: Boolean(screenSessionActive) };
+                executionEngine: engine, signal,
+                conversationId, memoryContext, memoryRevision: memory.getMemoryRevision?.(),
+                nativeAppearance: nativeAppearance(req.body.nativeAppearance ?? conversation.pendingTurn?.nativeAppearance, CONFIG.character),
+                screenSessionActive: Boolean(screenSessionActive) };
 
             await runTurnAndRespond({
                 conversation,
@@ -333,8 +388,11 @@ function makeRouter({
                 console.error('Response:', error.response?.data);
             }
 
-            conversation.messages.length = messageCountBeforeThisTurn;
-            conversation.pendingTurn = pendingTurn;
+            if (engine !== 'harness' || !preserveInterrupted(conversation, messageCountBeforeThisTurn, signal.aborted)) {
+                conversation.messages.length = messageCountBeforeThisTurn;
+                conversation.messages[0] = previousSystemMessage;
+                conversation.pendingTurn = pendingTurn;
+            }
             saveConversation(conversation);
 
             sendEvent({ type: 'error', error: `⚠️ AI Error: ${error.message}` });

@@ -23,7 +23,12 @@ async function runToolLoop(messages, config, onContentDelta, { callModel, toolHa
             const handler = toolHandlers[call.function.name];
             let result;
 
-            if (!handler) {
+            if (config.agentReliability) {
+                try {
+                    const args = JSON.parse(call.function.arguments || '{}');
+                    result = await config.agentReliability.execute(call.function.name, args, handler, config);
+                } catch (err) { result = { error: err.message }; }
+            } else if (!handler) {
                 result = { error: `Unknown tool: ${call.function.name}` };
             } else {
                 try {

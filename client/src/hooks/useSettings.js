@@ -105,6 +105,9 @@ export default function useSettings(onSettingsChange) {
             method: 'PATCH', body: JSON.stringify(patch),
         }));
     }
+    function removeCharacter(id) {
+        return refreshCharacter(() => apiJson(`/api/characters/${encodeURIComponent(id)}`, { method: 'DELETE' }));
+    }
     function uploadCharacterAnimation(id, file) {
         return refreshCharacter(() => upload(`/api/characters/${id}/animations/upload`, 'animation', file));
     }
@@ -118,6 +121,6 @@ export default function useSettings(onSettingsChange) {
         return data;
     }
     return { settings, characters, supportsProfiles, voices, pocketVoiceFiles, error, setError,
-        saveSetting, uploadCharacter, createCharacterFromExisting, updateCharacter,
+        saveSetting, uploadCharacter, createCharacterFromExisting, updateCharacter, removeCharacter,
         uploadCharacterAnimation, uploadCharacterImage, uploadVoice };
 }

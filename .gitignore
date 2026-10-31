@@ -12,17 +12,12 @@ dist
 dist-ssr
 *.local
 anki-mcp-server
-server/data/attachments
-server/data/conversations
-server/data/generated
-server/data/auth.json
-server/data/settings.json
 server/data/
 client/public/models
 client/public/animations
 /animation-studio
 /start-all.ps1
-client\README.ai.md
+client/README.ai.md
 server/certs
 
 # Editor directories and files
@@ -35,48 +30,15 @@ server/certs
 *.njsproj
 *.sln
 *.sw?
-client/README.ai.md
 server/assets/system-prompt.md
 LICENSE
 
 # Generated source bundle
 /combined_files.txt
-AGENT_CAPABILITIES_PLAN.md
-MEMORY_SYSTEM_PLAN.md
-REVIEW_PLAN.md
-scripts/benchmark-memory.js
-client/tests/ui.test.mjs
-tests/chat.test.cjs
-tests/client-utils.test.mjs
-tests/conversations.test.cjs
-tests/memory-dedup.test.cjs
-tests/memory.test.cjs
-tests/tool-loop.test.cjs
-STOCK_MONITOR_PLAN.md
-STOCKS.md
-CHARACTERS.md
 .gitignore
-scripts/batch_koikatsu_to_vrm.py
-scripts/check_hsin_wave_pose.py
-scripts/check_koikatsu_vrm.py
-.gitignore
-scripts/convert_kimodo_bvh_to_vrma.py
-scripts/create_hsin_relaxed_idle.py
-scripts/create_hsin_relaxed_preview.py
-scripts/create_hsin_wave_demo.py
-scripts/encode_hsin_wave_preview.py
-scripts/inspect_koikatsu_pmx.py
-scripts/KIMODO_VRMA.md
-scripts/KOIKATSU_VRM.md
-scripts/patch_hsin_lookat_expression.py
-.gitignore
-scripts/probe_koikatsu_import.py
-scripts/render_hsin_relaxed_preview.py
-scripts/render_hsin_wave_preview.py
-scripts/render_koikatsu_vrm.py
-.gitignore
-scripts/checkHsinSprings.mjs
-scripts/preview_vrm_web.mjs
-scripts/validate_kimodo_vrma.mjs
 
-scripts/__pycache__
+# Local development material (tracked files require separate untracking)
+/tests/
+/plans/
+/dev-tools/
+__pycache__/

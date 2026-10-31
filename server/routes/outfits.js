@@ -5,8 +5,22 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 
-function makeRouter({ characters = require('../lib/characters') } = {}) {
+function makeRouter({ characters = require('../lib/characters'), settings = require('../settings') } = {}) {
     const router = express.Router();
+    router.get('/character-trash', (_req, res) => res.json({ items: characters.listRemoved() }));
+    router.post('/character-trash/:id/restore', (req, res) => res.json({ items: characters.restoreRemoved(req.params.id), characters: characters.listCharacters() }));
+    router.delete('/character-trash/:id', (req, res) => res.json({ items: characters.deleteRemoved(req.params.id) }));
+    router.get('/characters/:id/model', (req, res, next) => {
+        try {
+            const filename = characters.modelPath(req.params.id, req.query.outfit);
+            res.set('Cache-Control', 'no-store').type('model/gltf-binary').sendFile(filename, error => {
+                if (error) next(error);
+            });
+        } catch (error) {
+            if (error.code === 'ENOENT') return res.status(404).json({ error: 'Character model not found.' });
+            next(error);
+        }
+    });
     function profile(id) {
         const character = characters.readCharacter(id);
         if (!character || character.legacy) throw Object.assign(new Error('Create a saved companion before adding outfits.'), { status: 400 });
@@ -18,6 +32,12 @@ function makeRouter({ characters = require('../lib/characters') } = {}) {
     });
     router.patch('/characters/:id/outfits/:outfitId', (req, res) => {
         res.json({ character: characters.updateOutfit(req.params.id, req.params.outfitId, { name: req.body?.name }) });
+    });
+    router.delete('/characters/:id/outfits/:outfitId', (req, res) => {
+        res.json({ character: characters.removeOutfit(req.params.id, req.params.outfitId) });
+    });
+    router.delete('/characters/:id', (req, res) => {
+        res.json({ settings: settings.removeCharacter(req.params.id), characters: characters.listCharacters() });
     });
 
     const modelUpload = multer({

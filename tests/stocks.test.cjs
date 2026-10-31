@@ -171,8 +171,16 @@ test('stock settings deep merge and authenticated route integration preserve sib
     const headers = { 'x-test-token': 'yes', 'Content-Type': 'application/json' };
     assert.equal((await fetch(`${url}/watchlist`, { method: 'POST', headers, body: JSON.stringify({ symbol: 'AAPL', quantity: 2 }) })).status, 201);
     assert.equal((await fetch(`${url}/watchlist/AAPL`, { method: 'PATCH', headers, body: '{"quantity":-1}' })).status, 400);
+    const holdings = { quantity: 5, averageCost: 90, targetAbove: 110, targetBelow: 95, dailyMovePercent: 4 };
+    const saved = await fetch(`${url}/watchlist/AAPL`, { method: 'PATCH', headers, body: JSON.stringify(holdings) });
+    assert.equal(saved.status, 200);
+    const confirmed = (await saved.json()).watchlist[0];
+    for (const [field, value] of Object.entries(holdings)) assert.equal(confirmed[field], value);
+    assert.equal(confirmed.value, 500);assert.equal(confirmed.gain, 50);
+    const reopened = (await (await fetch(url, { headers })).json()).watchlist[0];
+    for (const [field, value] of Object.entries(holdings)) assert.equal(reopened[field], value);
     const tools = require('../server/tools/handlers/stocks').createStockTools(() => f.service);
-    assert.equal(tools.handlers.get_watchlist().watchlist[0].quantity, 2);
+    assert.equal(tools.handlers.get_watchlist().watchlist[0].quantity, 5);
     assert.equal((await tools.handlers.get_stock_snapshot({ symbol: 'AAPL' })).currency, 'USD');
     assert.equal(tools.definitions.length, 5);assert.ok(!Object.keys(tools.handlers).some(name => /buy|sell|trade/.test(name)));
 });

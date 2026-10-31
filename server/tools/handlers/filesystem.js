@@ -18,17 +18,25 @@ function getRoot(config) {
     if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
         throw new Error(`Configured file access folder "${root}" no longer exists.`);
     }
-    return path.resolve(root);
+    return fs.realpathSync(root);
 }
 
 // Resolves a model-given relative path against the configured root and
 // rejects anything that would escape it (../ tricks, absolute paths on
 // either OS, etc.) — the whole safety boundary of this tool lives here.
 function resolveSafe(root, relativePath) {
-    const cleaned = (relativePath || '').replace(/^[/\\]+/, ''); // strip any leading slash so it can't look absolute
+    if (typeof relativePath !== 'string' || path.isAbsolute(relativePath) || path.win32.isAbsolute(relativePath) || /[:\x00]/.test(relativePath))
+        throw new Error('Use a relative path inside the allowed folder.');
+    const cleaned = relativePath;
     const resolved = path.resolve(root, cleaned);
     if (resolved !== root && !resolved.startsWith(root + path.sep)) {
         throw new Error('That path is outside the allowed folder.');
+    }
+    // A lexical prefix alone cannot confine a junction pointing elsewhere.
+    // Recheck each existing component before any read, rename or trash action.
+    for (let current = resolved; current !== root; current = path.dirname(current)) {
+        try { if (fs.lstatSync(current).isSymbolicLink()) throw new Error('Linked paths are outside the file tool boundary.'); }
+        catch (error) { if (error.code !== 'ENOENT') throw error; }
     }
     return resolved;
 }
@@ -46,7 +54,7 @@ async function listFiles({ subpath = '' }, config) {
     }
 
     const entries = fs.readdirSync(targetDir, { withFileTypes: true })
-        .filter(e => !isHidden(e.name))
+        .filter(e => !isHidden(e.name) && !e.isSymbolicLink())
         .map(e => {
             const full = path.join(targetDir, e.name);
             const stat = fs.statSync(full);
@@ -63,11 +71,13 @@ async function listFiles({ subpath = '' }, config) {
 }
 
 async function renameFile({ path: relativePath, newName }, config) {
-    if (!newName || /[/\\]/.test(newName)) {
+    if (typeof newName !== 'string' || !newName || /[/\\<>:"|?*\x00-\x1f]/.test(newName) || /[. ]$/.test(newName) ||
+        /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i.test(newName)) {
         throw new Error('newName must be a plain filename, not a path.');
     }
     const root = getRoot(config);
     const source = resolveSafe(root, relativePath);
+    if (source === root) throw new Error('The allowed root folder cannot be renamed.');
     if (!fs.existsSync(source)) throw new Error(`"${relativePath}" not found.`);
 
     // Preserve the original extension unless the model explicitly gave one
@@ -81,8 +91,10 @@ async function renameFile({ path: relativePath, newName }, config) {
     const dest = path.join(path.dirname(source), finalName);
     if (fs.existsSync(dest)) throw new Error(`"${finalName}" already exists in that folder.`);
 
+    const before = fs.lstatSync(source);
     fs.renameSync(source, dest);
-    return { ok: true, renamedTo: finalName };
+    verifyMove(source, dest, before);
+    return { ok: true, renamedTo: finalName, verification: { status: 'verified', scope: 'source absent; destination retains original file identity' } };
 }
 
 async function deleteFile({ path: relativePath }, config) {
@@ -90,14 +102,24 @@ async function deleteFile({ path: relativePath }, config) {
     const source = resolveSafe(root, relativePath);
     if (!fs.existsSync(source)) throw new Error(`"${relativePath}" not found.`);
 
-    const trashDir = path.join(root, '.trash');
+    if (source === root) throw new Error('The allowed root folder cannot be moved to trash.');
+    const trashDir = resolveSafe(root, '.trash');
     fs.mkdirSync(trashDir, { recursive: true });
 
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const dest = path.join(trashDir, `${stamp}__${path.basename(source)}`);
+    const dest = path.join(trashDir, `${stamp}__${crypto.randomUUID()}__${path.basename(source)}`);
+    const before = fs.lstatSync(source);
     fs.renameSync(source, dest);
+    verifyMove(source, dest, before);
 
-    return { ok: true, movedToTrash: true, note: 'File moved to .trash inside the allowed folder, not permanently deleted.' };
+    return { ok: true, movedToTrash: true, note: 'File moved to .trash inside the allowed folder, not permanently deleted.',
+        verification: { status: 'verified', scope: 'source absent; trash retains original file identity' } };
+}
+
+function verifyMove(source, dest, before) {
+    const after = fs.lstatSync(dest);
+    if (fs.existsSync(source) || before.dev !== after.dev || before.ino !== after.ino)
+        throw new Error('File move completed but its outcome could not be verified. Inspect the folder before retrying.');
 }
 
 async function viewImage({ path: relativePath }, config) {

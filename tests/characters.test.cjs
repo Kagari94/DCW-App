@@ -109,3 +109,77 @@ test('character context is fresh for each call and leaves saved messages unchang
     assert.doesNotMatch(result[0].content, /idle_rest/);
     assert.equal(messages[0].content, 'The available animations are: hello, spin.');
 });
+
+test('removing a selected companion restores another profile and preserves shared files and user data', t => {
+    const { root, charactersDir, voicesDir, store } = fixture(t);
+    fs.writeFileSync(path.join(charactersDir, 'base.vrm'), 'shared-model');
+    fs.writeFileSync(path.join(voicesDir, 'Hsin.safetensors'), 'shared-voice');
+    const id = randomUUID(), directory = store.directoryFor(id);
+    fs.mkdirSync(path.join(directory, 'animations'), { recursive: true });
+    fs.writeFileSync(path.join(directory, 'model.vrm'), 'owned-model');
+    fs.writeFileSync(path.join(directory, 'animations', 'wave.json'), '{}');
+    const first = store.createCharacter({ id, name: 'First', model: 'model.vrm', voice });
+    const next = store.createCharacter({ name: 'Next', legacyFile: 'base.vrm',
+        voice: { backend: 'kokoro', kokoro: 'af_sky', pocket: '' } });
+    const settings = createSettingsStore({ settingsPath: path.join(root, 'settings.json'), characters: store });
+    settings.updateSettings({ currentCharacter: first.id, backgroundColor: '#123456', pocketTts: { streaming: true } });
+    for (const file of ['memory.db', 'conversations.db']) fs.writeFileSync(path.join(root, file), 'user-data');
+    const updated = settings.removeCharacter(first.id);
+    assert.equal(updated.currentCharacter, next.id);
+    assert.equal(updated.character.id, next.id);
+    assert.equal(updated.voice, 'af_sky');
+    assert.equal(updated.backgroundColor, '#123456');
+    assert.equal(updated.pocketTts.streaming, true);
+    assert.equal(fs.existsSync(directory), false);
+    assert.equal(store.listCharacters().some(character => character.id === first.id), false);
+    assert.equal(fs.readFileSync(path.join(charactersDir, 'base.vrm'), 'utf8'), 'shared-model');
+    assert.equal(fs.readFileSync(path.join(voicesDir, 'Hsin.safetensors'), 'utf8'), 'shared-voice');
+    for (const file of ['memory.db', 'conversations.db']) assert.equal(fs.readFileSync(path.join(root, file), 'utf8'), 'user-data');
+});
+
+test('shared VRMs cannot be removed; inactive removal and the last selection stay consistent', t => {
+    const { root, charactersDir, store } = fixture(t);
+    fs.writeFileSync(path.join(charactersDir, 'base.vrm'), 'model');
+    const companion = store.createCharacter({ name: 'Saved', legacyFile: 'base.vrm', voice });
+    const settings = createSettingsStore({ settingsPath: path.join(root, 'settings.json'), characters: store });
+    settings.updateSettings({ currentCharacter: 'base.vrm' });
+    assert.throws(() => settings.removeCharacter('base.vrm'), { status: 409 });
+    assert.equal(settings.getSettings().currentCharacter, 'base.vrm');
+    settings.removeCharacter(companion.id);
+    assert.equal(settings.getSettings().currentCharacter, 'base.vrm');
+    assert.equal(fs.existsSync(path.join(charactersDir, 'base.vrm')), true);
+    const updated = settings.removeCharacter('base.vrm');
+    assert.equal(updated.currentCharacter, null);
+    assert.equal(updated.character, null);
+    assert.deepEqual(store.listCharacters(), []);
+    assert.equal(store.listRemoved().length, 2); // profile and source both recoverable
+    assert.throws(() => settings.removeCharacter('base.vrm'), { status: 404 });
+});
+
+test('failed removal restores the original selection without changing profile voices', t => {
+    const { root, charactersDir, store } = fixture(t);
+    fs.writeFileSync(path.join(charactersDir, 'base.vrm'), 'model');
+    const first = store.createCharacter({ name: 'First', legacyFile: 'base.vrm', voice });
+    const second = store.createCharacter({ name: 'Second', legacyFile: 'base.vrm', voice: { ...voice, kokoro: 'af_sky' } });
+    const settings = createSettingsStore({ settingsPath: path.join(root, 'settings.json'),
+        characters: { ...store, removeCharacter: () => { throw new Error('File is locked.'); } } });
+    settings.updateSettings({ currentCharacter: first.id });
+    const before = settings.getSettings();
+    assert.throws(() => settings.removeCharacter(first.id), /File is locked/);
+    assert.deepEqual(settings.getSettings(), before);
+    assert.deepEqual(store.readCharacter(first.id).voice, voice);
+    assert.equal(store.readCharacter(second.id).voice.kokoro, 'af_sky');
+});
+
+test('removal rejects traversal and junctions outside the character library', t => {
+    const { root, store } = fixture(t);
+    const outside = path.join(root, 'outside');
+    fs.mkdirSync(outside);
+    fs.writeFileSync(path.join(outside, 'keep.vrm'), 'keep');
+    assert.throws(() => store.removeCharacter('../outside/keep.vrm'), { status: 400 });
+    assert.throws(() => store.removeCharacter(randomUUID()), { status: 404 });
+    const id = randomUUID();
+    fs.symlinkSync(outside, store.directoryFor(id), 'junction');
+    assert.throws(() => store.removeCharacter(id), { status: 400 });
+    assert.equal(fs.readFileSync(path.join(outside, 'keep.vrm'), 'utf8'), 'keep');
+});

@@ -7,18 +7,38 @@ import useLatestCallback from '../hooks/useLatestCallback';
 const dateTime = value => value ? new Date(value).toLocaleString() : 'Unknown';
 function amount(value, currency) {
     if (value == null || !Number.isFinite(value)) return '—';
-    return `${value.toLocaleString(undefined, { maximumFractionDigits: 4 })} ${currency || ''}`.trim();
+    return `${value.toLocaleString(undefined, { maximumSignificantDigits: 12 })} ${currency || ''}`.trim();
 }
-function StockCard({ item, busy, onSave, onRemove }) {
+function StockCard({ item, defaultDailyMovePercent, busy, onSave, onRemove }) {
     const [editing, setEditing] = useState(false);
+    const [saved, setSaved] = useState(false), [saveError, setSaveError] = useState(''), [saving, setSaving] = useState(false);
     const quote = item.quote;
-    function submit(event) {
+    const details = [
+        ['Shares', item.quantity == null ? 'Not set' : item.quantity.toLocaleString(undefined, { maximumSignificantDigits: 15 })],
+        ['Average cost', item.averageCost == null ? 'Not set' : amount(item.averageCost, item.currency)],
+        ...(item.quantity != null ? [['Market value', amount(item.value, item.currency)], ['Gain/loss', amount(item.gain, item.currency)]] : []),
+        ['Alert above', item.targetAbove == null ? 'Not set' : amount(item.targetAbove, item.currency)],
+        ['Alert below', item.targetBelow == null ? 'Not set' : amount(item.targetBelow, item.currency)],
+        ['Daily move', `±${item.dailyMovePercent ?? defaultDailyMovePercent}%${item.dailyMovePercent == null ? ' (default)' : ''}`],
+    ];
+    async function submit(event) {
         event.preventDefault();
+        if (busy || saving) return;
+        setSaveError('');setSaved(false);setSaving(true);
         const form = new FormData(event.currentTarget), update = {};
         for (const key of ['quantity', 'averageCost', 'targetAbove', 'targetBelow', 'dailyMovePercent']) {
             const raw = form.get(key);update[key] = raw === '' ? null : Number(raw);
         }
-        onSave(item.symbol, update).then(saved => { if (saved) setEditing(false); });
+        try {
+            const result = await onSave(item.symbol, update);
+            if (!result.ok) { setSaveError(result.error);return; }
+            const confirmed = result.data.watchlist?.find(stock => stock.symbol === item.symbol);
+            if (!confirmed || Object.entries(update).some(([key, value]) => confirmed[key] !== value)) {
+                setSaveError('The server did not confirm these holdings and alerts. Please retry.');return;
+            }
+            setEditing(false);setSaved(true);
+        } catch (reason) { setSaveError(reason.message); }
+        finally { setSaving(false); }
     }
     return <article className="stock-card">
         <div className="stock-card-heading"><strong>{item.name}</strong><button type="button" disabled={busy}
@@ -31,29 +51,40 @@ function StockCard({ item, busy, onSave, onRemove }) {
             {quote?.delayMinutes == null ? ' · Delay unknown' : quote.delayMinutes > 0 ? ` · ${quote.delayMinutes} min delay` : ' · No delay reported'}</div>
         <div className="stock-meta">Quote: {dateTime(quote?.quotedAt)}</div>
         {item.verificationNeeded && <p role="status">Large change needs verification; alerts paused for this sample.</p>}
-        {item.quantity != null && <div>Shares: {item.quantity} · Value: {amount(item.value, item.currency)}
-            {item.gain != null && <div>Gain/loss: {amount(item.gain, item.currency)}</div>}</div>}
+        <details className="stock-details" aria-label={`Saved holdings and alerts for ${item.symbol}`}>
+            <summary><strong>Saved details</strong>
+                {saved && <span className="stock-save-status" role="status">Saved</span>}</summary>
+            <dl>{details.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
+        </details>
         <div className="stock-card-actions"><label><input type="checkbox" checked={item.enabled} disabled={busy}
             onChange={event => onSave(item.symbol, { enabled: event.target.checked })} /> Follow</label>
-            <button type="button" onClick={() => setEditing(value => !value)}>{editing ? 'Cancel' : 'Holdings & alerts'}</button></div>
-        {editing && <form className="stock-edit" onSubmit={submit}>
-            <SettingsField label="Shares (optional)" name="quantity" type="number" min="0" step="any" defaultValue={item.quantity ?? ''} />
-            <SettingsField label={`Average cost (${item.currency})`} name="averageCost" type="number" min="0" step="any" defaultValue={item.averageCost ?? ''} />
-            <SettingsField label={`Above (${item.currency})`} name="targetAbove" type="number" min="0.000001" step="any" defaultValue={item.targetAbove ?? ''} />
-            <SettingsField label={`Below (${item.currency})`} name="targetBelow" type="number" min="0.000001" step="any" defaultValue={item.targetBelow ?? ''} />
-            <SettingsField label="Daily move (%)" name="dailyMovePercent" type="number" min="0.1" max="100" step="0.1" defaultValue={item.dailyMovePercent ?? ''} />
-            <button type="submit" disabled={busy}>Save</button>
+            <button type="button" disabled={busy || saving} onClick={() => {
+                setEditing(value => !value);setSaved(false);setSaveError('');
+            }}>{editing ? 'Cancel' : 'Holdings & alerts'}</button></div>
+        {editing && <form className="stock-edit" onSubmit={submit} onInvalid={event => setSaveError(event.target.validationMessage)}>
+            <SettingsField label="Shares (optional)" name="quantity" type="number" min="0" step="any" disabled={busy} defaultValue={item.quantity ?? ''} />
+            <SettingsField label={`Average cost (${item.currency})`} name="averageCost" type="number" min="0" step="any" disabled={busy} defaultValue={item.averageCost ?? ''} />
+            <SettingsField label={`Above (${item.currency})`} name="targetAbove" type="number" min="0.000001" step="any" disabled={busy} defaultValue={item.targetAbove ?? ''} />
+            <SettingsField label={`Below (${item.currency})`} name="targetBelow" type="number" min="0.000001" step="any" disabled={busy} defaultValue={item.targetBelow ?? ''} />
+            <SettingsField label="Daily move (%)" name="dailyMovePercent" type="number" min="0.1" max="100" step="0.1" disabled={busy} defaultValue={item.dailyMovePercent ?? ''} />
+            {saveError && <p className="stock-save-error" role="alert">{saveError}</p>}
+            <button type="submit" disabled={busy || saving}>{saving ? 'Saving…' : 'Save'}</button>
         </form>}
     </article>;
 }
 export default function StocksWindow({ onClose, onConfigChange, onAlertsRead, onPrepareVoice, updateSignal = 0 }) {
     const [data, setData] = useState(null), [error, setError] = useState(''), [busy, setBusy] = useState(false);
     const [tab, setTab] = useState('watchlist'), [results, setResults] = useState([]);
-    const lifecycle = useRef(null), busyRef = useRef(false);
+    const lifecycle = useRef(null), busyRef = useRef(false), dataRevision = useRef(0);
     const readCallback = useLatestCallback(onAlertsRead), configCallback = useLatestCallback(onConfigChange);
     const load = useLatestCallback(async () => {
-        try { setData(await apiJson('/api/stocks', { signal: lifecycle.current?.signal }));setError(''); }
+        const revision = dataRevision.current;
+        try {
+            const next = await apiJson('/api/stocks', { signal: lifecycle.current?.signal });
+            if (revision === dataRevision.current) { setData(next);setError(''); }
+        }
         catch (reason) {
+            if (revision !== dataRevision.current) return;
             if (reason.name !== 'AbortError') setError(reason.status === 404
                 ? 'Stock monitoring is unavailable in the running backend. Restart the companion backend, then retry.'
                 : reason.message);
@@ -66,14 +97,18 @@ export default function StocksWindow({ onClose, onConfigChange, onAlertsRead, on
     }, [load]);
     useEffect(() => { if (updateSignal) load(); }, [updateSignal, load]);
     async function action(path, body, method = 'POST') {
-        if (busyRef.current) return false;
-        busyRef.current = true;setBusy(true);setError('');
+        if (busyRef.current) return { ok: false, error: 'Another stock update is in progress. Please try again.' };
+        busyRef.current = true;dataRevision.current++;setBusy(true);setError('');
         try {
             const next = await apiJson(path, { method, body: body === undefined ? undefined : JSON.stringify(body), signal: lifecycle.current?.signal });
+            dataRevision.current++;
             if (next.watchlist) { setData(next);configCallback(next.config); }
             else await load();
-            return true;
-        } catch (reason) { if (reason.name !== 'AbortError') setError(reason.message);return false; }
+            return { ok: true, data: next };
+        } catch (reason) {
+            if (reason.name !== 'AbortError') setError(reason.message);
+            return { ok: false, error: reason.message };
+        }
         finally { busyRef.current = false;setBusy(false); }
     }
     async function search(event) {
@@ -129,12 +164,12 @@ export default function StocksWindow({ onClose, onConfigChange, onAlertsRead, on
                         <button type="submit" disabled={busy}>Search</button>
                     </form>
                     {results.length > 0 && <div className="stock-search-results">{results.map(item => <button type="button" key={item.symbol} disabled={busy || data.watchlist.some(s => s.symbol === item.symbol)}
-                        onClick={() => action('/api/stocks/watchlist', { symbol: item.symbol }).then(saved => { if (saved) setResults([]); })}>
+                        onClick={() => action('/api/stocks/watchlist', { symbol: item.symbol }).then(result => { if (result.ok) setResults([]); })}>
                         <strong>{item.name}</strong><span>{item.symbol} · {item.exchange} · Add</span></button>)}</div>}
                     <div className="stock-card-actions"><button type="button" disabled={busy || !data.watchlist.length} onClick={() => action('/api/stocks/refresh')}>Refresh prices</button>
                         <span className="stock-meta">Checked: {data.status.lastQuoteCheck ? dateTime(data.status.lastQuoteCheck) : 'Not yet'}</span></div>
                     {!data.watchlist.length && <p>Add stocks you own or want to follow. Share quantities are optional.</p>}
-                    {data.watchlist.map(item => <StockCard key={item.symbol} item={item} busy={busy}
+                    {data.watchlist.map(item => <StockCard key={item.symbol} item={item} defaultDailyMovePercent={data.config.dailyMovePercent} busy={busy}
                         onSave={(symbol, update) => action(`/api/stocks/watchlist/${encodeURIComponent(symbol)}`, update, 'PATCH')}
                         onRemove={symbol => action(`/api/stocks/watchlist/${encodeURIComponent(symbol)}`, undefined, 'DELETE')} />)}
                 </section>
@@ -143,7 +178,7 @@ export default function StocksWindow({ onClose, onConfigChange, onAlertsRead, on
                         disabled={busy || !data.config.enabled || !data.config.analysisEnabled}
                         onClick={() => action('/api/stocks/alerts/retry')}>Retry explanations</button>}
                     {!!data.unreadCount && <button type="button" disabled={busy} onClick={() => action('/api/stocks/alerts/read',
-                        { ids: data.alerts.filter(a => !a.read).map(a => a.id) }).then(saved => { if (saved) readCallback(); })}>Mark read</button>}
+                        { ids: data.alerts.filter(a => !a.read).map(a => a.id) }).then(result => { if (result.ok) readCallback(); })}>Mark read</button>}
                     {!data.alerts.length && <p>No alerts yet. First quotes establish a baseline; later threshold crossings can notify you.</p>}
                     {data.alerts.map(alert => <article className={`stock-card${alert.read ? '' : ' stock-unread'}`} key={alert.id}>
                         <strong>{alert.title}</strong><div className="stock-meta">{dateTime(alert.created)}</div>

@@ -1,3 +1,5 @@
+const skills = require('./skills');
+const { chatTuning, appendReasoning } = require('./openRouterTuning');
 // ============================================
 // server/lib/toolCallLoop.js — model-agnostic tool-calling round-trip loop
 // ============================================
@@ -10,6 +12,8 @@ const { readCharacter } = require('./characters.js');
 const { isSimpleSocialTurn, requestContextStats } = require('./chatContext.js');
 const { StringDecoder } = require('node:string_decoder');
 const { InvalidModelOutputError, modelOutputState } = require('./modelOutput.js');
+const { createReliability, currentTurnStart } = require('./agent/reliability');
+const { fitContext } = require('./harness/context');
 
 function isConnectionReset(err) {
     return err.code === 'ECONNRESET' || err.message === 'socket hang up';
@@ -97,6 +101,7 @@ function streamOnce(requestBody, config, onContentDelta, onFirstDelta) {
             ...(config.API_KEY && { Authorization: `Bearer ${config.API_KEY}` }),
         },
         responseType: 'stream',
+        signal: config.signal,
         httpAgent: defaultHttpAgent,
         // CA_CERT_PATH lets a specific provider (e.g. a LAN endpoint behind
         // a self-signed reverse proxy) pin trust to one cert, without
@@ -108,10 +113,12 @@ function streamOnce(requestBody, config, onContentDelta, onFirstDelta) {
     }).then(response => new Promise((resolve, reject) => {
         let buffer = '';
         let content = '';
+        let finishReason;
         let publishedLength = 0;
         let failed = false;
         const decoder = new StringDecoder('utf8');
         const toolCallAccumulator = {};
+        const reasoningDetails = [];
 
         response.data.on('data', (chunk) => {
             buffer += decoder.write(chunk);
@@ -133,7 +140,9 @@ function streamOnce(requestBody, config, onContentDelta, onFirstDelta) {
 
                 const choice = parsed.choices?.[0];
                 if (!choice) continue;
+                finishReason = choice.finish_reason || finishReason;
                 const delta = choice.delta || {};
+                appendReasoning(reasoningDetails, delta.reasoning_details);
 
                 if (delta.content) {
                     content += delta.content;
@@ -171,6 +180,7 @@ function streamOnce(requestBody, config, onContentDelta, onFirstDelta) {
 
         response.data.on('end', () => {
             if (failed) return;
+            if (!content && finishReason === 'length') { reject(new Error('The model reached its output limit before replying. Increase the total output limit or reduce thinking.')); return; }
             const toolCalls = Object.keys(toolCallAccumulator).length > 0
                 ? Object.values(toolCallAccumulator)
                 : undefined;
@@ -178,22 +188,24 @@ function streamOnce(requestBody, config, onContentDelta, onFirstDelta) {
                 if (publishedLength === 0) onFirstDelta();
                 if (onContentDelta) onContentDelta(content.slice(publishedLength));
             }
-            resolve({ role: 'assistant', content: content || null, tool_calls: toolCalls });
+            resolve({ role: 'assistant', content: content || null, tool_calls: toolCalls, ...(reasoningDetails.length ? {reasoning_details: reasoningDetails} : {}) });
         });
 
         response.data.on('error', reject);
     }));
 }
 
-async function callModel(messages, config, onContentDelta) {
-    const toolDefinitions = isSimpleSocialTurn(messages) ? [] : getToolDefinitions();
-
+async function prepareMessages(messages, config) {
     // Expanded fresh on every call, not once upfront — this is what lets a
     // tool (like view_image) inject a new lean attachment mid-loop and have
     // it actually reach the model on the very next call, while what gets
     // persisted (`messages`, mutated below) stays lean path-only metadata.
     const withDate = withCurrentDateTime(await buildExpandedMessages(messages));
-    const expandedMessages = withMemoryContext(withCharacterContext(withDate, config.characterId), config.memoryContext);
+    let expandedMessages = withMemoryContext(withCharacterContext(withDate, config.characterId), config.memoryContext);
+    const appearance = config.nativeAppearance;
+    const outfitNote = appearance ? '\nNative character outfits: ' + JSON.stringify(appearance.outfits) +
+        '\nCurrent native outfit ID: ' + appearance.activeOutfit + '. Use list_outfits/change_outfit for outfit changes.' : '';
+    expandedMessages = [{ ...expandedMessages[0], content: expandedMessages[0].content + outfitNote + skills.context() }, ...expandedMessages.slice(1)];
 
     if (config.DEBUG) {
         const last = expandedMessages[expandedMessages.length - 1];
@@ -206,12 +218,30 @@ async function callModel(messages, config, onContentDelta) {
         }
     }
 
-    const requestBody = {
+    return expandedMessages;
+}
+
+async function callModel(messages, config, onContentDelta) {
+    const agent = config.agentReliability;
+    agent?.assertProgress();
+    const toolDefinitions = isSimpleSocialTurn(messages) ? [] : (agent?.catalog.visible() || getToolDefinitions());
+
+    const expandedMessages = await prepareMessages(messages, config);
+
+    let requestBody = {
+        ...chatTuning(config),
         model: config.MODEL_NAME,
         messages: expandedMessages,
         tools: toolDefinitions.length > 0 ? toolDefinitions : undefined,
         stream: true,
     };
+    if (agent) {
+        requestBody.messages[0] = { ...requestBody.messages[0], content: requestBody.messages[0].content + agent.instructions };
+        const window = config.automation?.contextWindow || 32768;
+        requestBody.max_tokens = Math.min(requestBody.max_tokens || 8192, Math.floor(window / 4));
+        requestBody = fitContext(requestBody, window, currentTurnStart(requestBody.messages),
+            { workingContext: agent.workingContext() }).body;
+    }
     if (config.DEBUG) console.log('AI request context:', requestContextStats(requestBody));
 
     // A dropped connection is only safely retryable while NOTHING has been
@@ -241,9 +271,12 @@ async function callModel(messages, config, onContentDelta) {
 //   { needsScreenFrame: { toolCallId }, uiEvents }  — paused, waiting on
 //                                                      the client (see below)
 function runWithTools(messages, config, onContentDelta) {
-    return runToolLoop(messages, config, onContentDelta, {
+    if (config.executionEngine === 'harness' && config.automation?.enabled !== false)
+        return require('./harness/chat').runHarnessChat(messages, config, onContentDelta);
+    const agent = createReliability(messages, getToolDefinitions());
+    return runToolLoop(messages, { ...config, agentReliability: agent }, onContentDelta, {
         callModel, toolHandlers: getToolHandlers(), maxIterations: MAX_ITERATIONS,
     });
 }
 
-module.exports = { runWithTools, withCharacterContext };
+module.exports = { runWithTools, withCharacterContext, prepareMessages };

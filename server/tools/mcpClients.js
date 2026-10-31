@@ -48,7 +48,8 @@ async function loadMcpTools() {
                 });
                 // Handler just forwards the call to the MCP server and hands back its
                 // result — the round-trip loop treats this identically to a local function
-                handlers[tool.name] = (args) => client.callTool({ name: tool.name, arguments: args });
+                handlers[tool.name] = (args, config = {}) => client.callTool({ name: tool.name, arguments: args }, undefined,
+                    { signal: config.signal, timeout: 60000 });
                 summaries.push({ name: tool.name, description: tool.description, source: server.name });
             }
 

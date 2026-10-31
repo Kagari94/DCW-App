@@ -7,6 +7,7 @@ const multer = require('multer');
 const { getSettings } = require('../settings.js');
 const { transcribe } = require('../lib/speechToText.js');
 const { relayPocketStream } = require('../lib/pocketTtsStream.js');
+const { withPocketTtsLock } = require('../lib/pocketTtsQueue.js');
 const router = express.Router();
 const { beginForeground } = require('../lib/memory/foreground');
 router.use(['/voice', '/transcribe'], (req, res, next) => {
@@ -50,12 +51,6 @@ function getModelDir() {
 // concurrent requests. Batching: Batch size is always 1." — pocketTtsQueue
 // below serializes our calls to it so nothing ever overlaps, regardless of
 // how many chat replies fire close together.
-let pocketTtsQueue = Promise.resolve();
-function withPocketTtsLock(fn) {
-    const run = pocketTtsQueue.then(fn, fn);
-    pocketTtsQueue = run.then(() => {}, () => {}); // keep the chain alive even if this call rejected
-    return run;
-}
 
 async function generatePocketTtsAudio(text, CONFIG) {
     const axios = require('axios');

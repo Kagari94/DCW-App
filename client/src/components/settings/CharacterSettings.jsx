@@ -77,15 +77,28 @@ export function CharacterCreator({ characters, initialModel = '', uploadCharacte
 }
 
 export default function CharacterSettings({ settings, characters, saveSetting, updateCharacter,
-    uploadCharacterAnimation, uploadCharacterImage, onCreate, onError, supportsProfiles = true }) {
+    removeCharacter, uploadCharacterAnimation, uploadCharacterImage, onCreate, onError, supportsProfiles = true }) {
+    const [removing, setRemoving] = useState(false);
+    const removingRef = useRef(false);
+    async function remove(id) {
+        if (removingRef.current) return false;
+        removingRef.current = true; setRemoving(true);
+        try { await removeCharacter(id); return true; }
+        catch (error) { onError(error.message); return false; }
+        finally { removingRef.current = false; setRemoving(false); }
+    }
     const selected = characters.find(character => character.id === settings.currentCharacter) || settings.character;
     return <>
         <div className="appearance-grid">
             {characters.map(character => <AppearanceCard key={character.id}
                 name={`${character.name}${character.legacy ? ' (VRM only)' : ''}`} imageUrl={character.imageUrl}
-                selected={character.id === settings.currentCharacter} onSelect={() => saveSetting({ currentCharacter: character.id })}
-                onUpload={character.legacy || !supportsProfiles ? undefined : file => uploadCharacterImage(character.id, file)} onError={onError} />)}
-            {supportsProfiles && <button type="button" className="appearance-add" aria-label="Create companion" onClick={() => onCreate()}>
+                selected={character.id === settings.currentCharacter} disabled={removing}
+                onSelect={() => saveSetting({ currentCharacter: character.id })}
+                onUpload={character.legacy || !supportsProfiles ? undefined : file => uploadCharacterImage(character.id, file)} onError={onError}
+                onRemove={supportsProfiles && removeCharacter ? () => remove(character.id) : undefined}
+                removeMessage={character.legacy ? `Remove "${character.name}" and its VRM file?`
+                    : `Remove "${character.name}" and its companion files? Chat history, user memory and shared voices will be kept.`} />)}
+            {supportsProfiles && <button type="button" className="appearance-add" aria-label="Create companion" disabled={removing} onClick={() => onCreate()}>
                 <span>+</span><span>Create companion</span>
             </button>}
         </div>

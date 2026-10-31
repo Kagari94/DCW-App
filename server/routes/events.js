@@ -13,6 +13,7 @@
 // unauthenticated surface.
 const express = require('express');
 const router = express.Router();
+const { keepAlive } = require('../lib/streamKeepalive');
 
 // Every currently-open /api/events response, so broadcast() can write to
 // all of them. A plain Set is plenty at this scale (one person, a handful
@@ -28,15 +29,16 @@ router.get('/events', (req, res) => {
     res.write('\n'); // nudges some proxies/browsers to treat the connection as open immediately
 
     clients.add(res);
+    keepAlive(res);
 
-    req.on('close', () => {
+    res.on('close', () => {
         clients.delete(res);
     });
 });
 
 // Called by ankiHeartbeat.js (and, later, any other background check) to
 // push one event to every open tab/device at once. Silently drops a write
-// to any response that's already gone stale — req.on('close') should
+// to any response that's already gone stale — res.on('close') should
 // catch most of these first, but a write to a half-dead socket can still
 // throw, and this is a best-effort push channel, not something worth
 // crashing the heartbeat over.

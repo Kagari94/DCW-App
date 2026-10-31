@@ -1,0 +1,9 @@
+{
+  "name": "companion-harness-runtime",
+  "private": true,
+  "description": "Optional, pinned background agent runtime. No Web UI is launched.",
+  "dependencies": {
+    "@deepseek-ai/dsh": "0.2.1-rc.2",
+    "ajv": "8.20.0"
+  }
+}

@@ -18,7 +18,7 @@ rather.
   Companion window, or ask the companion to change clothes
 - **Stock watchlist** — the chat bar's Stocks window follows selected US/European
   stocks through Yahoo Finance, with configurable checks, saved holdings, price/news
-  alerts, companion explanations and optional voice. See [Stock monitoring](STOCKS.md).
+  alerts, companion explanations and optional voice. See [Stock monitoring](dev-tools/notes/dev-tools\\notes\\dev-tools\notes\STOCKS.md).
 - **Voice in, voice out** — speech-to-text via Whisper, text-to-speech via
   Kokoro / Pocket TTS, streamed sentence-by-sentence so playback starts
   before the whole reply has finished
@@ -63,7 +63,7 @@ Enter the access token printed by the backend. Configure the model provider in
 Settings; the default endpoint is `http://localhost:1234/v1/chat/completions`.
 Open Companion (👕) from the chat bar; its Model tab's **+** card creates a
 companion from an uploaded or existing VRM. Personal models and saved data are ignored by Git.
-See [Companions](CHARACTERS.md) for the folder layout and character settings.
+See [Companions](dev-tools/notes/dev-tools\\notes\\dev-tools\notes\CHARACTERS.md) for the folder layout and character settings.
 
 The backend listens on port 3000. The client probes HTTPS port 3443 first,
 then permits HTTP port 3000 only when the page itself uses HTTP. For remote
@@ -77,6 +77,42 @@ no custom prompt exists. Existing custom prompts and saved data are preserved.
 
 Checks: `npm run check`, `npm test`, `npm run lint`, `npm run build`.
 Tests use temporary conversation stores and mocked AI responses, not personal data.
+
+## Automation engine
+
+When automation is enabled for chat, the first turn loads its background engine.
+Successful replies keep one engine ready for the configured idle lifetime (30 minutes by default) for the same
+conversation and configuration. Each turn gets a fresh session and request budget;
+changing conversations or model/tool settings loads a new engine. Cancellation
+stops it, and idle engines cannot call tools or providers.
+
+Automation settings can retain it until backend shutdown (-1), release it after each reply (0), or use 1-1440 idle minutes. Console permission popups offer allow once, allow for the current backend session in this conversation workspace, or reject. Session grants are memory-only and revocable under Automation > Permissions; they never disable the write sandbox.
+
+For startup/reuse tuning, see `keepWarmMinutes`, `warmDuration()` and `keepRuntime()` in
+[service.js](server/lib/harness/service.js). The private per-turn connection is in
+[runtimeBridge.js](server/lib/harness/runtimeBridge.js). A failed local connection
+can be retried once before any model request is received. Requests that could
+reach the model provider are never automatically replayed.
+
+Both chat paths discover tools with `search_tools`, retain structured working
+notes with `set_working_context`, and stop after three identical failed actions.
+Large tool registries send core/task-relevant schemas first; discovery loads the
+original schemas without changing permissions or restarting the warm engine.
+File writes, exports and moves return readback evidence. Other tool acknowledgements
+remain unverified until a relevant check confirms the requested outcome.
+
+On Windows, automation scratch workspaces live under
+`%LOCALAPPDATA%/DesktopCompanion/AutomationWorkspaces/<host>/`. Existing files in
+`server/data/harness-prototype/{workspace,workspaces}` migrate once by verified
+copy, preserving originals and avoiding copied NTFS security descriptors. Include
+the new workspace folder when transferring ongoing automation work to another PC;
+conversation history and generated chat attachments still use `server/data`.
+Copied workspaces containing links, over 10,000 entries, over 256 MiB, or deeper
+than 20 directories require manual review; the app will preserve their originals.
+`get_console_environment` diagnoses the current shell/workspace. Approval does
+not override Windows ownership, script execution policy or the write sandbox.
+
+Local implementation plans and validation notes are kept in `plans/` (not included in public checkouts).
 
 ## Known limitations
 
@@ -161,3 +197,9 @@ on first use. Compare candidates with `memory:benchmark -- --semantic` before
 enabling one, especially for Finnish. No model has been downloaded or enabled
 by this upgrade. `COMPANION_MEMORY_CONTEXT_TOKENS` adjusts the estimated prompt
 budget; token estimates are conservative byte-based estimates, not a tokenizer.
+
+## Local development files
+
+Tests and fixtures live in `tests/`, implementation plans in `plans/`, and private experiments/notes in `dev-tools/`. These directories are ignored by Git. Operational commands remain in `scripts/` and `server/scripts/`.
+
+`npm test` runs the local automated tests, including the client tests; it reports clearly when this checkout does not contain them. `npm run memory:benchmark` also requires the local test files. `npm run check`, `npm run memory:check` and `npm run memory:retry` remain available independently.

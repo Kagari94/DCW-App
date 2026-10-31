@@ -9,7 +9,15 @@ const { getToolSummaries } = require('../tools');
 const router = express.Router();
 
 router.get('/tools', (req, res) => {
-    res.json({ tools: getToolSummaries() });
+    const tools = [...getToolSummaries()];
+    const harness = require('../lib/harness/service').getHarnessService().snapshot();
+    if (harness.installed && harness.configuration.enabled) {
+        tools.push(...require('../lib/harness/files').workspaceDefinitions().map(({ function: tool }) => ({
+            name: tool.name, description: tool.description, source: 'Automation',
+        })), { name: process.platform === 'win32' ? 'pwsh' : 'bash', source: 'Automation',
+            description: 'Run a sandboxed console command after approval in the main chat.' });
+    }
+    res.json({ tools: [...new Map(tools.map(tool => [tool.name, tool])).values()] });
 });
 
 
