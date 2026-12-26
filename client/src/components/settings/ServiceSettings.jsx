@@ -11,7 +11,16 @@ export default function ServiceSettings({ settings, saveSetting }) {
             <p className="settings-note">Connection for the background live-camera monitor. Toggle it from the camera button in chat.</p>
             {CAMERA_FIELDS.map(([key, label, type]) => <SettingsField key={key} label={label} type={type}
                 value={settings.cameraGatekeeper?.[key] || ''}
+                placeholder={key === 'apiKey' && settings.cameraGatekeeper?.apiKeySet
+                    ? 'Saved key kept. Type to replace it.' : undefined}
                 onChange={event => saveSetting({ cameraGatekeeper: { [key]: event.target.value } })} />)}
+            {/* Saved keys are never sent to the browser; removing one is explicit. */}
+            {settings.cameraGatekeeper?.apiKeySet && !settings.cameraGatekeeper?.apiKey && (
+                <button type="button"
+                    onClick={() => saveSetting({ cameraGatekeeper: { apiKey: '', apiKeyClear: true } })}>
+                    Remove saved camera key
+                </button>
+            )}
         </div>
             <div>
                 <label className="settings-label">Web Search Provider</label>
@@ -23,7 +32,8 @@ export default function ServiceSettings({ settings, saveSetting }) {
                     className="settings-select"
                 >
                     <option value="searxng">SearXNG (self-hosted, free, no key)</option>
-                    <option value="brave">Brave Search (needs API key + card for signup)</option>
+                    {settings.webSearch?.provider === 'brave' &&
+                        <option value="brave" disabled>Former search provider unavailable</option>}
                     <option value="duckduckgo">DuckDuckGo (free, unreliable)</option>
                 </select>
 
@@ -44,19 +54,8 @@ export default function ServiceSettings({ settings, saveSetting }) {
                     </>
                 )}
 
-                {settings.webSearch?.provider === 'brave' && (
-                    <>
-                        <label className="settings-label settings-label-spaced">Brave Search API Key</label>
-                        <input
-                            type="password"
-                            value={settings.webSearch?.apiKey || ''}
-                            onChange={(e) => saveSetting({
-                                webSearch: { apiKey: e.target.value },
-                            })}
-                            className="settings-select"
-                        />
-                    </>
-                )}
+                {settings.webSearch?.provider === 'brave' &&
+                    <div className="settings-note">Choose SearXNG or DuckDuckGo to resume web search.</div>}
             </div>
 
             <div>

@@ -3,7 +3,7 @@
 // consoleCommands: 'ask' prompts for every command; 'allow' grants console
 // commands in this workspace without a prompt, so a machine can be set up once
 // and keep shell access across restarts.
-const DEFAULTS = { enabled: true, timeoutMinutes: 10, maxModelRequests: 24, contextWindow: 0, keepWarmMinutes: 30,
+const DEFAULTS = { enabled: true, timeoutMinutes: 10, maxModelRequests: 24, contextWindow: 0, keepWarmMinutes: -1,
     consoleCommands: 'ask' };
 function validate(value, previous = DEFAULTS) {
     if (value !== undefined && (!value || typeof value !== 'object' || Array.isArray(value)))

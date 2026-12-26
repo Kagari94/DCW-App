@@ -1,4 +1,5 @@
 const fs = require('node:fs');
+const { writeJsonAtomic } = require('./atomicJson');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { createLibraryTrash } = require('./library-trash');
@@ -67,12 +68,12 @@ function createCharacterStore({ charactersDir = CHARACTERS_DIR, voicesDir = VOIC
             const manifest = readManifest(id);
             if (manifest.version !== 1 || manifest.id !== id ||
                 !['model.vrm', null].includes(manifest.model)) throw new Error(`Invalid character manifest: ${id}`);
-            validateProfile(manifest);
+            const {voice} = validateProfile(manifest);
             if ((manifest.image && manifest.image !== 'preview.webp') ||
                 (manifest.imageRevision && !ID_PATTERN.test(manifest.imageRevision))) badRequest('Invalid companion image.');
             if (manifest.preparedKey) {
                 if (!preparedKey(manifest.preparedKey) || manifest.model !== null || manifest.legacyFile) badRequest('Invalid prepared character profile.');
-                return {id, name:manifest.name, personality:readPersonality(directory, manifest.personality), voice:manifest.voice || null,
+                return {id, name:manifest.name, personality:readPersonality(directory, manifest.personality), voice,
                     preparedKey:manifest.preparedKey, modelName:manifest.name, modelUrl:'', outfits:[], activeOutfit:'', animations:[], legacy:false};
             }
             const originalFilename = manifest.legacyFile || `${id}/model.vrm`;
@@ -100,7 +101,7 @@ function createCharacterStore({ charactersDir = CHARACTERS_DIR, voicesDir = VOIC
                 id, name: manifest.name, personality: readPersonality(directory, manifest.personality),
                 imageUrl: manifest.image && fs.existsSync(path.join(directory, 'preview.webp'))
                     ? `${modelUrl(id)}/preview.webp?v=${manifest.imageRevision || '1'}` : null,
-                voice: manifest.voice || null, modelName: active.modelName,
+                voice, modelName: active.modelName,
                 modelUrl: active.modelUrl, outfits, activeOutfit: active.id, animations, legacy: false,
             };
         }
@@ -127,20 +128,18 @@ function createCharacterStore({ charactersDir = CHARACTERS_DIR, voicesDir = VOIC
         if (typeof personality !== 'string' || personality.length > 5000) badRequest('Personality must be at most 5000 characters.');
         if (legacyFile && (!modelFile(legacyFile) || !fs.existsSync(path.join(charactersDir, legacyFile)))) badRequest('Existing VRM not found.');
         if (!legacyFile && model !== 'model.vrm' && !(model === null && preparedKey(key))) badRequest('Character model is missing.');
-        if (!voice || typeof voice !== 'object' || !['kokoro', 'pocket-tts'].includes(voice.backend) ||
-            typeof voice.kokoro !== 'string' || typeof voice.pocket !== 'string') badRequest('Invalid character voice.');
-        return { name: name.trim(), personality: personality.trim(), voice, legacyFile, model };
+        if (!voice || typeof voice !== 'object' || Array.isArray(voice) ||
+            (voice.pocket !== undefined && typeof voice.pocket !== 'string')) badRequest('Invalid character voice.');
+        // Older profiles stored both engines. Keep the Pocket selection even
+        // when the former active engine was Kokoro. Blank uses Pocket's default.
+        return { name: name.trim(), personality: personality.trim(), voice: { pocket: voice.pocket || '' }, legacyFile, model };
     }
 
     function writeManifest(id, manifest) {
         const directory = directoryFor(id);
         const destination = path.join(directory, 'character.json');
-        const temporary = `${destination}.${crypto.randomUUID()}.tmp`;
         fs.mkdirSync(directory, { recursive: true });
-        try {
-            fs.writeFileSync(temporary, JSON.stringify(manifest, null, 2), { flag: 'wx' });
-            fs.renameSync(temporary, destination);
-        } finally { fs.rmSync(temporary, { force: true }); }
+        writeJsonAtomic(destination, manifest);
         return readCharacter(id);
     }
 
@@ -310,8 +309,7 @@ function createCharacterStore({ charactersDir = CHARACTERS_DIR, voicesDir = VOIC
     }
 
     function voiceFromSettings(settings) {
-        return { backend: settings.ttsBackend || 'kokoro', kokoro: settings.voice || 'af_bella',
-            pocket: settings.pocketTts?.voice || '' };
+        return { pocket: settings.pocketTts?.voice || '' };
     }
 
     function profileVoiceSettings(settings, character) {
@@ -320,7 +318,7 @@ function createCharacterStore({ charactersDir = CHARACTERS_DIR, voicesDir = VOIC
         const base = process.env.COMPANION_VOICE_BASE_URL || `http://127.0.0.1:${process.env.PORT || 3000}/voices`;
         const url = pocket && !pocket.includes('://') && fs.existsSync(path.join(voicesDir, pocket))
             ? `${base.replace(/\/$/, '')}/${encodeURIComponent(pocket)}` : pocket;
-        return { ...settings, ttsBackend: character.voice.backend, voice: character.voice.kokoro,
+        return { ...settings,
             pocketTts: { ...settings.pocketTts, voice: url } };
     }
 

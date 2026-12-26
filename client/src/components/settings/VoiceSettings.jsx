@@ -17,7 +17,7 @@ function filenameFromVoiceUrl(url) {
     }
 }
 
-export default function VoiceSettings({ settings, voices, pocketVoiceFiles, saveSetting, uploadVoice, onError }) {
+export default function VoiceSettings({ settings, pocketVoiceFiles, saveSetting, uploadVoice, onError }) {
     const currentVoiceFilename = filenameFromVoiceUrl(settings.pocketTts?.voice);
     const currentVoiceKnown = pocketVoiceFiles.includes(currentVoiceFilename);
     const saveVoiceInputSetting = patch => saveSetting({ voiceInput: patch });
@@ -27,73 +27,48 @@ export default function VoiceSettings({ settings, voices, pocketVoiceFiles, save
     }
     return <>
             <div>
-                <label className="settings-label">TTS Backend</label>
+                <label className="settings-label">Pocket TTS Server URL</label>
+                <input
+                    type="text"
+                    value={settings.pocketTts?.baseUrl || 'http://localhost:8000'}
+                    onChange={(e) => saveSetting({
+                        pocketTts: { baseUrl: e.target.value },
+                    })}
+                    className="settings-select"
+                />
+                <label className="settings-label settings-label-spaced">Voice</label>
                 <select
-                    value={settings.ttsBackend || 'kokoro'}
-                    onChange={(e) => saveSetting({ ttsBackend: e.target.value })}
+                    value={currentVoiceKnown ? currentVoiceFilename : ''}
+                    onChange={(e) => {
+                        if (!e.target.value) return;
+                        const url = `${VOICES_BASE}/${e.target.value}`;
+                        saveSetting({ pocketTts: { voice: url } });
+                    }}
                     className="settings-select"
                 >
-                    <option value="kokoro">Kokoro (built-in)</option>
-                    <option value="pocket-tts">Pocket TTS (cloned voice)</option>
+                    <option value="">
+                        {settings.pocketTts?.voice && !currentVoiceKnown
+                            ? `${settings.pocketTts.voice} (custom)`
+                            : '-- select a voice --'}
+                    </option>
+                    {pocketVoiceFiles.map(f => <option key={f} value={f}>{f}</option>)}
                 </select>
-            </div>
-
-            {settings.ttsBackend === 'pocket-tts' ? (
-                <div>
-                    <label className="settings-label">Pocket TTS Server URL</label>
+                <div className="settings-note">
+                    Leave unselected to use pocket-tts's own default voice. Add new voice files
+                    below (under "Add Voice") — export them once with `pocket-tts export-voice`
+                    rather than uploading a raw reference clip directly.
+                </div>
+                <label className="settings-checkbox-row settings-checkbox-row-spaced">
                     <input
-                        type="text"
-                        value={settings.pocketTts?.baseUrl || 'http://localhost:8000'}
+                        type="checkbox"
+                        checked={settings.pocketTts?.streaming ?? false}
                         onChange={(e) => saveSetting({
-                            pocketTts: { baseUrl: e.target.value },
+                            pocketTts: { streaming: e.target.checked },
                         })}
-                        className="settings-select"
                     />
-                    <label className="settings-label settings-label-spaced">Voice</label>
-                    <select
-                        value={currentVoiceKnown ? currentVoiceFilename : ''}
-                        onChange={(e) => {
-                            if (!e.target.value) return;
-                            const url = `${VOICES_BASE}/${e.target.value}`;
-                            saveSetting({ pocketTts: { voice: url } });
-                        }}
-                        className="settings-select"
-                    >
-                        <option value="">
-                            {settings.pocketTts?.voice && !currentVoiceKnown
-                                ? `${settings.pocketTts.voice} (custom)`
-                                : '-- select a voice --'}
-                        </option>
-                        {pocketVoiceFiles.map(f => <option key={f} value={f}>{f}</option>)}
-                    </select>
-                    <div className="settings-note">
-                        Leave unselected to use pocket-tts's own default voice. Add new voice files
-                        below (under "Add Voice") — export them once with `pocket-tts export-voice`
-                        rather than uploading a raw reference clip directly.
-                    </div>
-                    <label className="settings-checkbox-row settings-checkbox-row-spaced">
-                        <input
-                            type="checkbox"
-                            checked={settings.pocketTts?.streaming ?? false}
-                            onChange={(e) => saveSetting({
-                                pocketTts: { streaming: e.target.checked },
-                            })}
-                        />
-                        Stream audio (lower latency, experimental)
-                    </label>
-                </div>
-            ) : (
-                <div>
-                    <label className="settings-label">Voice (TTS output)</label>
-                    <select
-                        value={settings.voice || 'af_bella'}
-                        onChange={(e) => saveSetting({ voice: e.target.value })}
-                        className="settings-select"
-                    >
-                        {voices.map(v => <option key={v} value={v}>{v}</option>)}
-                    </select>
-                </div>
-            )}
+                    Stream audio (lower latency, experimental)
+                </label>
+            </div>
 
             <div>
                 <label className="settings-label">Voice Input (speech-to-text)</label>

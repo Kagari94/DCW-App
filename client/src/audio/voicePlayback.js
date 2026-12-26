@@ -142,14 +142,14 @@ export class VoicePlayback {
         if (session.error && !session.controller.signal.aborted) throw session.error;
     }
 
-    async play(text, { voice = 'af_bella', onAnalyser } = {}) {
+    async play(text, { onAnalyser } = {}) {
         if (!text.trim()) return;
         const session = this.begin({ onAnalyser });
         session.finished = true; // This path completes through source.onended.
         try {
             const response = await requireOk(await apiFetch('/api/voice', {
                 method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ text, voice }), signal: session.controller.signal,
+                body: JSON.stringify({ text }), signal: session.controller.signal,
             }));
             const bytes = await response.arrayBuffer();
             await session.previous;

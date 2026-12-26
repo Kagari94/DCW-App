@@ -7,8 +7,8 @@ const fs = require('fs');
 const path = require('path');
 const multer = require('multer');
 const crypto = require('node:crypto');
-const { getSettings, updateSettings } = require('../settings.js');
-const { CHARACTERS_DIR, animationFile, directoryFor, readCharacter, listCharacters,
+const { getSettings, updateSettings, publicSettings } = require('../settings.js');
+const { animationFile, directoryFor, readCharacter, listCharacters,
     createCharacter, updateCharacter, voiceFromSettings } = require('../lib/characters.js');
 const CONFIG = require('../config.js');
 const { getHttpsAgent } = require('../lib/httpAgents.js');
@@ -16,11 +16,10 @@ const { getHttpsAgent } = require('../lib/httpAgents.js');
 const router = express.Router();
 router.use(require('./outfits'));
 
-const POCKET_VOICES_DIR = path.join(__dirname, '../data/voices');
-
 // ---- GET/POST current settings ----
+// Responses never include saved keys/tokens; see publicSettings in settings.js.
 router.get('/settings', (req, res) => {
-    res.json(getSettings());
+    res.json(publicSettings(getSettings()));
 });
 
 router.post('/settings', async (req, res) => {
@@ -37,7 +36,7 @@ router.post('/settings', async (req, res) => {
             { getSettings, updateSettings, service: req.app.locals.localVoice });
         if (req.body.stockMonitor) {
             require('../lib/stocks/service').getStockService().changed();
-            require('../lib/heartbeat/registry').refreshHeartbeat('stock-monitor');
+            require('../lib/heartbeat/scheduler').refreshHeartbeat('stock-monitor');
         }
         const inferenceSettings = config => JSON.stringify([
             config.AI_API_URL, config.MODEL_NAME, config.API_KEY, config.CA_CERT_PATH,
@@ -46,7 +45,7 @@ router.post('/settings', async (req, res) => {
             require('../lib/memory/index.js').resumeMemoryJobs();
             require('../lib/stocks/service').getStockService().retryFailed();
         }
-        res.json(updated);
+        res.json(publicSettings(updated));
     }
     catch (error) { res.status(error.status || 500).json({ error: error.message }); }
 });
@@ -64,9 +63,11 @@ const OPENAI_CURATED_MODELS = [
 ];
 
 // ---- List available LLM models ----
-// Accepts optional ?provider=/&baseUrl=/&apiKey= query overrides so the
+// Accepts optional ?provider=/&baseUrl= query overrides (and a typed key in the
+// X-Provider-Api-Key header, so keys stay out of URLs and logs) so the
 // settings UI can preview a provider's model list WHILE it's being edited,
 // before the user has clicked Apply and actually saved anything.
+const endpointKey = url => String(url || '').replace(/\/chat\/completions\/?$/, '').replace(/\/+$/, '').toLowerCase();
 router.get('/models', async (req, res) => {
     const CONFIG = getSettings();
     const provider = req.query.provider || CONFIG.llm?.provider || 'lmstudio';
@@ -76,9 +77,15 @@ router.get('/models', async (req, res) => {
     }
 
     const savedProviderCfg = CONFIG.llm?.providers?.[provider] || {};
-    const baseUrlRaw = req.query.baseUrl || savedProviderCfg.baseUrl || (provider === 'lmstudio' ? CONFIG.AI_API_URL : '');
-    const apiKey = req.query.apiKey ?? savedProviderCfg.apiKey ?? '';
-    // Not exposed as a query override (unlike baseUrl/apiKey above) — the CA
+    const savedBaseUrl = savedProviderCfg.baseUrl || (provider === 'lmstudio' ? CONFIG.AI_API_URL : '');
+    const baseUrlRaw = req.query.baseUrl || savedBaseUrl;
+    // The saved key only ever goes to the saved endpoint. An overridden baseUrl
+    // must bring its own key; otherwise any request could name a host and
+    // receive the stored credential as a Bearer token.
+    const typedKey = req.get('x-provider-api-key');
+    const sameEndpoint = endpointKey(baseUrlRaw) === endpointKey(savedBaseUrl);
+    const apiKey = typedKey ?? (sameEndpoint ? savedProviderCfg.apiKey || '' : '');
+    // Not exposed as an override (unlike baseUrl/apiKey above) — the CA
     // cert is a machine-local trust setting, not something that makes sense
     // to preview ad hoc from the UI. Always comes from the saved setting.
     const caCertPath = savedProviderCfg.caCertPath || '';
@@ -205,71 +212,6 @@ router.post('/characters/:id/animations/upload', animationUpload.single('animati
     if (!req.file) return res.status(400).json({ error: 'Select a .vrma or .json animation.' });
     try { res.status(201).json({ character: readCharacter(req.params.id) }); }
     catch (error) { res.status(error.status || 500).json({ error: error.message }); }
-});
-
-const voiceUploadStorage = multer.diskStorage({
-    destination: (req, file, cb) => {
-        if (!fs.existsSync(POCKET_VOICES_DIR)) fs.mkdirSync(POCKET_VOICES_DIR, { recursive: true });
-        cb(null, POCKET_VOICES_DIR);
-    },
-    filename: (req, file, cb) => cb(null, file.originalname),
-});
-
-const uploadVoice = multer({
-    storage: voiceUploadStorage,
-    fileFilter: (req, file, cb) => {
-        if (!file.originalname.toLowerCase().endsWith('.safetensors')) {
-            return cb(new Error('Only .safetensors files are allowed'));
-        }
-        cb(null, true);
-    },
-    limits: { fileSize: 200 * 1024 * 1024 },
-});
-
-router.post('/pocket-voices/upload', uploadVoice.single('voice'), (req, res) => {
-    if (!req.file) {
-        return res.status(400).json({ error: 'No file uploaded, or it was rejected (must be .safetensors).' });
-    }
-    res.json({ filename: req.file.filename });
-});
-
-// ---- List available Kokoro voices ----
-router.get('/voices', (req, res) => {
-    const voicesDir = CONFIG.KOKORO_VOICES_DIR;
-
-    if (!voicesDir || !fs.existsSync(voicesDir)) {
-        return res.json({ voices: KOKORO_VOICES_FALLBACK, source: 'fallback' });
-    }
-
-    try {
-        const files = fs.readdirSync(voicesDir)
-            .filter(f => f.toLowerCase().endsWith('.bin'))
-            .map(f => f.replace(/\.bin$/i, ''));
-        res.json({ voices: files, source: 'folder' });
-    } catch (error) {
-        res.status(500).json({ error: 'Could not list voices.', voices: KOKORO_VOICES_FALLBACK });
-    }
-});
-
-const KOKORO_VOICES_FALLBACK = [
-    'af_alloy', 'af_aoede', 'af_bella', 'af_heart', 'af_jessica',
-    'af_kore', 'af_nicole', 'af_nova', 'af_river', 'af_sarah', 'af_sky',
-    'am_adam', 'am_echo', 'am_eric', 'am_fenrir', 'am_liam',
-    'am_michael', 'am_onyx', 'am_puck', 'am_santa',
-    'bf_alice', 'bf_emma', 'bf_isabella', 'bf_lily',
-    'bm_daniel', 'bm_fable', 'bm_george', 'bm_lewis',
-];
-
-// ---- List locally exported Pocket TTS voice files ----
-router.get('/pocket-voices', (req, res) => {
-    try {
-        if (!fs.existsSync(POCKET_VOICES_DIR)) return res.json({ voices: [] });
-        const files = fs.readdirSync(POCKET_VOICES_DIR)
-            .filter(f => f.toLowerCase().endsWith('.safetensors'));
-        res.json({ voices: files });
-    } catch (error) {
-        res.status(500).json({ error: 'Could not list pocket-tts voices.', voices: [] });
-    }
 });
 
 router.use((error, req, res, next) => {

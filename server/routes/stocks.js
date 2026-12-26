@@ -1,7 +1,7 @@
 const express = require('express');
 function makeRouter({ service = require('../lib/stocks/service').getStockService(),
     getSettings = require('../settings').getSettings, updateSettings = require('../settings').updateSettings,
-    refreshHeartbeat = require('../lib/heartbeat/registry').refreshHeartbeat } = {}) {
+    refreshHeartbeat = require('../lib/heartbeat/scheduler').refreshHeartbeat } = {}) {
     const router = express.Router();
     const handle = fn => async (req, res) => {
         try { await fn(req, res); }

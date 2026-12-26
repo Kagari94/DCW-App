@@ -1,11 +1,11 @@
-// ============================================
-// server/routes/voice.js — Kokoro TTS generation + Whisper transcription
-// ============================================
+// Pocket TTS output and Whisper transcription.
 const express = require('express');
+const axios = require('axios');
+const fs = require('node:fs');
 const path = require('path');
 const multer = require('multer');
 const { getSettings } = require('../settings.js');
-const { transcribe } = require('../lib/speechToText.js');
+const { transcribe, whisperModel } = require('../lib/speechToText.js');
 const { relayPocketStream } = require('../lib/pocketTtsStream.js');
 const { withPocketTtsLock } = require('../lib/pocketTtsQueue.js');
 const router = express.Router();
@@ -17,149 +17,106 @@ router.use(['/voice', '/transcribe'], (req, res, next) => {
     next();
 });
 
-let KokoroTTS;
-let ttsInstance = null;
-let modelDir = null;
+const POCKET_VOICES_DIR = path.join(__dirname, '../data/voices');
+const SPEECH_TIMEOUT_MS = 60000;
 
-async function loadTTS() {
-    if (!KokoroTTS) {
-        ({ KokoroTTS } = await import("kokoro-js"));
-    }
-    if (!ttsInstance) {
-        ttsInstance = await KokoroTTS.from_pretrained("onnx-community/Kokoro-82M-ONNX", {
-            dtype: "q8",
-        });
-        // Record where the model actually resolved to, so we can find its voices/ folder later
-        modelDir = path.join(
-            require.resolve('@huggingface/transformers').replace(/[\\/]src[\\/].*$/, ''),
-            'models', 'onnx-community', 'Kokoro-82M-ONNX'
-        );
-    }
-    return ttsInstance;
-}
-
-function getModelDir() {
-    return modelDir;
-}
-
-// ---- Pocket TTS (separate local server, used for a cloned voice) ----
-// POST /tts there is form-encoded (not JSON): text, plus an optional
-// voice_url (built-in voice name, or an http(s)/hf:// URL — point this at an
-// exported .safetensors voice so the server's own voice-state caching
-// applies, rather than re-uploading/re-encoding a raw clip every request).
-// Confirmed from pocket-tts's own AGENTS.md: "Server mode does not support
-// concurrent requests. Batching: Batch size is always 1." — pocketTtsQueue
-// below serializes our calls to it so nothing ever overlaps, regardless of
-// how many chat replies fire close together.
-
-async function generatePocketTtsAudio(text, CONFIG) {
-    const axios = require('axios');
-    const pocketConfig = CONFIG.pocketTts || {};
-    const baseUrl = pocketConfig.baseUrl || 'http://localhost:8000';
-
-    const params = new URLSearchParams();
-    params.append('text', text);
-    if (pocketConfig.voice) {
-        params.append('voice_url', pocketConfig.voice);
-    }
-
-    // The server streams the response, but axios with responseType
-    // 'arraybuffer' waits for the full stream and hands back the complete
-    // bytes — a deliberate simplification so this route's response contract
-    // (one complete WAV buffer) stays identical to the Kokoro path below,
-    // meaning the frontend needs zero changes. True low-latency streaming
-    // through to the browser would be a separate, bigger change.
-    const response = await axios.post(`${baseUrl}/tts`, params, {
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        responseType: 'arraybuffer',
-    });
-
-    return Buffer.from(response.data);
-}
-
-router.post('/voice', async (req, res) => {
-    const { text, voice } = req.body;
-
-    if (!text || typeof text !== 'string') {
-        return res.status(400).json({ error: 'Text is required.' });
-    }
-
+// Saved voice URLs carry whatever hostname the page was opened from (a LAN
+// address, a proxy name...). Pocket TTS runs beside the backend and /voices
+// only answers direct local requests, so point it at loopback. Anything that
+// is not one of our exported voice files passes through unchanged.
+function localVoiceUrl(voice) {
     try {
-        const CONFIG = getSettings();
-        let wavBuffer;
+        const url = new URL(voice);
+        if (!url.pathname.startsWith('/voices/')) return voice;
+        const name = decodeURIComponent(url.pathname.slice('/voices/'.length));
+        if (name !== path.basename(name) || !fs.existsSync(path.join(POCKET_VOICES_DIR, name))) return voice;
+        return `http://127.0.0.1:${process.env.PORT || 3000}/voices/${encodeURIComponent(name)}`;
+    } catch { return voice; }
+}
 
-        if (CONFIG.ttsBackend === 'pocket-tts') {
-            wavBuffer = await withPocketTtsLock(() => generatePocketTtsAudio(text, CONFIG));
-        } else {
-            const tts = await loadTTS();
-            const audio = await tts.generate(text, {
-                voice: voice || 'af_sarah',
-            });
-            // audio.audio is a Float32Array, audio.sampling_rate is the sample rate
-            // Convert to a WAV buffer to send over HTTP
-            wavBuffer = floatToWav(audio.audio, audio.sampling_rate);
+// Both playback routes share Pocket's single-request model with precision reloads.
+// The deadline starts when this request owns the model. Closing the client
+// cancels both queued and active work, including a stream waiting on playback.
+function speak(streaming) {
+    return async (req, res) => {
+        const { text } = req.body;
+        if (typeof text !== 'string' || !text.trim()) {
+            return res.status(400).json({ error: 'Text is required.' });
         }
+        const client = new AbortController();
+        const onClose = () => client.abort();
+        res.once('close', onClose);
+        let deadline;
+        try {
+            await withPocketTtsLock(async () => {
+                client.signal.throwIfAborted();
+                deadline = AbortSignal.timeout(SPEECH_TIMEOUT_MS);
+                const signal = AbortSignal.any([client.signal, deadline]);
+                const { baseUrl = 'http://localhost:8000', voice } = getSettings().pocketTts || {};
+                const form = new URLSearchParams({ text });
+                if (voice) form.set('voice_url', localVoiceUrl(voice));
+                const upstream = await axios.post(baseUrl.replace(/\/+$/, '') + '/tts', form, {
+                    responseType: streaming ? 'stream' : 'arraybuffer',
+                    signal,
+                });
+                if (streaming) return relayPocketStream(upstream.data, res, signal);
+                res.type('audio/wav').send(Buffer.from(upstream.data));
+            });
+        } catch (error) {
+            if (client.signal.aborted) return;
+            const timedOut = deadline?.aborted;
+            // Axios errors include the request form and may contain private text.
+            console.error('Pocket TTS request failed', timedOut ? 'timeout' : error.code || error.name);
+            if (res.headersSent) return res.destroy();
+            const detail = [400, 422].includes(error.response?.status) ? ' Check the selected voice in Voice settings.' : ' Check the voice service status.';
+            res.status(timedOut ? 504 : 502).json({
+                error: timedOut ? 'Pocket TTS did not finish in time.' : 'Pocket TTS could not generate speech.' + detail,
+            });
+        } finally {
+            res.off('close', onClose);
+        }
+    };
+}
 
-        res.set('Content-Type', 'audio/wav');
-        res.send(wavBuffer);
+router.post('/voice', speak(false));
+router.post('/voice/stream', speak(true));
 
-    } catch (error) {
-        console.error('❌ TTS Error:', error);
-        res.status(500).json({ error: `⚠️ TTS Error: ${error.message}` });
-    }
+const voiceUploadStorage = multer.diskStorage({
+    destination: (req, file, cb) => {
+        if (!fs.existsSync(POCKET_VOICES_DIR)) fs.mkdirSync(POCKET_VOICES_DIR, { recursive: true });
+        cb(null, POCKET_VOICES_DIR);
+    },
+    filename: (req, file, cb) => cb(null, file.originalname),
 });
 
-async function streamPocketTtsAudio(text, CONFIG, res, signal) {
-    const axios = require('axios');
-    const pocketConfig = CONFIG.pocketTts || {};
-    const baseUrl = pocketConfig.baseUrl || 'http://localhost:8000';
-
-    const params = new URLSearchParams();
-    params.append('text', text);
-    if (pocketConfig.voice) {
-        params.append('voice_url', pocketConfig.voice);
-    }
-
-    const upstream = await axios.post(`${baseUrl}/tts`, params, {
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        responseType: 'stream',
-        signal,
-        timeout: 60000,
-    });
-    await relayPocketStream(upstream.data, res, signal);
-}
-
-router.post('/voice/stream', async (req, res) => {
-    const { text } = req.body;
-
-    if (!text || typeof text !== 'string') {
-        return res.status(400).json({ error: 'Text is required.' });
-    }
-
-    const CONFIG = getSettings();
-    if (CONFIG.ttsBackend !== 'pocket-tts') {
-        return res.status(400).json({ error: 'Streaming is only supported with the pocket-tts backend.' });
-    }
-
-    const controller = new AbortController();
-    const onClose = () => controller.abort();
-    res.on('close', onClose);
-    try {
-        await withPocketTtsLock(() => {
-            controller.signal.throwIfAborted();
-            return streamPocketTtsAudio(text, CONFIG, res, controller.signal);
-        });
-    } catch (error) {
-        if (controller.signal.aborted) return;
-        console.error('❌ TTS Stream Error:', error);
-        if (!res.headersSent) {
-            res.status(500).json({ error: `⚠️ TTS Stream Error: ${error.message}` });
-        } else {
-            // A normal end would disguise a truncated sentence as success.
-            res.destroy();
+const uploadVoice = multer({
+    storage: voiceUploadStorage,
+    fileFilter: (req, file, cb) => {
+        if (!file.originalname.toLowerCase().endsWith('.safetensors')) {
+            return cb(new Error('Only .safetensors files are allowed'));
         }
-    } finally {
-        res.off('close', onClose);
+        cb(null, true);
+    },
+    limits: { fileSize: 200 * 1024 * 1024 },
+});
+
+router.post('/pocket-voices/upload', (req, res) => uploadVoice.single('voice')(req, res, error => {
+    if (error) return res.status(400).json({ error: error.message });
+    if (!req.file) {
+        return res.status(400).json({ error: 'No file uploaded, or it was rejected (must be .safetensors).' });
+    }
+    res.json({ filename: req.file.filename });
+}));
+
+// ---- List locally exported Pocket TTS voice files ----
+router.get('/pocket-voices', (req, res) => {
+    try {
+        if (!fs.existsSync(POCKET_VOICES_DIR)) return res.json({ voices: [] });
+        const files = fs.readdirSync(POCKET_VOICES_DIR)
+            .filter(f => f.toLowerCase().endsWith('.safetensors'));
+        res.json({ voices: files });
+    } catch (error) {
+        res.status(500).json({ error: 'Could not list pocket-tts voices.', voices: [] });
     }
 });
 
@@ -183,50 +140,14 @@ router.post('/transcribe', uploadAudio.single('audio'), async (req, res) => {
         // pick a cheap model for background polling chunks vs. the main
         // configured model for the actual command chunk. Falls back to the
         // settings default (used by push-to-talk, which never overrides it).
-        const modelName = req.body.model || CONFIG.voiceInput?.whisperModel || 'Xenova/whisper-base.en';
+        const modelName = whisperModel(CONFIG.voiceInput, req.body.model);
         const text = await transcribe(req.file.buffer, modelName);
         res.json({ text });
     } catch (error) {
+        if (error.status === 400) return res.status(400).json({ error: error.message });
         console.error('❌ Transcription Error:', error);
         res.status(500).json({ error: `⚠️ Transcription Error: ${error.message}` });
     }
 });
 
-// Minimal WAV encoder — wraps raw PCM float data into a playable WAV buffer
-function floatToWav(floatData, sampleRate) {
-    const numChannels = 1;
-    const bitsPerSample = 16;
-    const bytesPerSample = bitsPerSample / 8;
-    const blockAlign = numChannels * bytesPerSample;
-    const byteRate = sampleRate * blockAlign;
-    const dataLength = floatData.length * bytesPerSample;
-
-    const buffer = Buffer.alloc(44 + dataLength);
-
-    buffer.write('RIFF', 0);
-    buffer.writeUInt32LE(36 + dataLength, 4);
-    buffer.write('WAVE', 8);
-    buffer.write('fmt ', 12);
-    buffer.writeUInt32LE(16, 16); // fmt chunk size
-    buffer.writeUInt16LE(1, 20); // PCM format
-    buffer.writeUInt16LE(numChannels, 22);
-    buffer.writeUInt32LE(sampleRate, 24);
-    buffer.writeUInt32LE(byteRate, 28);
-    buffer.writeUInt16LE(blockAlign, 32);
-    buffer.writeUInt16LE(bitsPerSample, 34);
-    buffer.write('data', 36);
-    buffer.writeUInt32LE(dataLength, 40);
-
-    // Convert float32 (-1.0 to 1.0) to int16 PCM
-    let offset = 44;
-    for (let i = 0; i < floatData.length; i++) {
-        const s = Math.max(-1, Math.min(1, floatData[i]));
-        buffer.writeInt16LE(s < 0 ? s * 0x8000 : s * 0x7FFF, offset);
-        offset += 2;
-    }
-
-    return buffer;
-}
-
 module.exports = router;
-module.exports.getModelDir = getModelDir;

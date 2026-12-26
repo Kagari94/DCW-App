@@ -27,7 +27,7 @@ const failed = result => !!(result?.error || result?.isError || result?.ok === f
 // Parse the pinned runtime's explicit markers rather than guessing from prose.
 function shellOutcome(output, status = 'completed') {
     const sandbox = /\[sandbox: (?:file access denied|the sandbox runner itself failed)[^\]]*\]/i.test(output);
-    const runnerFailed = /the sandbox runner itself failed|SANDBOX_UNAVAILABLE|sandbox[^\n]*grant[^\n]*failed|SetNamedSecurityInfo/i.test(output);
+    const runnerFailed = /the sandbox runner itself failed|SANDBOX_UNAVAILABLE|sandbox[^\n]*grant[^\n]*failed|SetNamedSecurityInfo|Windows ACL grant failed|AclWriteGrant dispose/i.test(output);
     const code = [...output.matchAll(/\[exit code: (-?\d+)\]/g)].at(-1)?.[1];
     const interrupted = /\[(?:timed out after|stopped:|killed by signal:)/i.test(output);
     // Windows PowerShell can emit a non-terminating permission error and exit 0.
@@ -38,7 +38,7 @@ function shellOutcome(output, status = 'completed') {
     const isError = status === 'failed' || sandbox || runnerFailed || permissionError || executionPolicy || missingShell || interrupted || (code !== undefined && Number(code) !== 0);
     const diagnostic = missingShell ? 'shell_missing' : runnerFailed ? 'sandbox_unavailable' : sandbox ? 'sandbox_denied' : executionPolicy ? 'execution_policy' : permissionError ? 'os_permission_denied' : null;
     const error = missingShell ? 'PowerShell was not found on this PC. Check get_console_environment; another command approval cannot install or locate it.' :
-        runnerFailed ? 'The console sandbox could not start or provision Windows permissions. The command may not have run. Check get_console_environment and the workspace ownership; do not replay the action or disable the sandbox.' :
+        runnerFailed ? 'The console sandbox could not start or provision Windows permissions. Preserve the reported path and Win32 error; check get_console_environment. An unavailable extra root can be omitted from later fresh capabilities, but a failed command was not automatically retried. Do not disable confinement or repeat unchanged denied writes.' :
         executionPolicy ? 'PowerShell started but Windows blocked a script under its execution policy. Another approval cannot change this. For npm/npx use the installed npm.cmd/npx.cmd launcher. Do not change the machine execution policy.' :
         'Windows sandbox or file permissions blocked execution. Approval was not a grant of access outside the workspace. Use the current workspace; repeated approval cannot repair OS permissions.';
     return { output, isError, ...(code !== undefined ? { exitCode: Number(code) } : {}),
@@ -65,9 +65,13 @@ function validNotes(notes) {
     return notes && typeof notes === 'object' && Object.keys(notes).length === noteFields.length &&
         noteFields.every(key => typeof notes[key] === 'string' && notes[key].length <= 1200);
 }
+function isCaptureMessage(item) {
+    const text = typeof item.content === 'string' ? item.content : Array.isArray(item.content) ?
+        item.content.filter(block => block.type === 'text').map(block => block.text).join('\n') : '';
+    return item.role === 'user' && /^\[(?:Viewing image:|Screen (?:capture|frame captured)|Selected screen crop;)/.test(text);
+}
 function currentTurnStart(messages) {
-    return messages.findLastIndex(item => item.role === 'user' &&
-        !(typeof item.content === 'string' && /^\[(?:Viewing image:|Screen (?:capture|frame captured))/.test(item.content)));
+    return messages.findLastIndex(item => item.role === 'user' && !isCaptureMessage(item));
 }
 function createReliability(messages, definitions) {
     if (definitions.some(item => item.function.name === 'set_working_context')) throw new Error('Reserved agent tool name: set_working_context');
@@ -119,4 +123,4 @@ function createReliability(messages, definitions) {
         },
     };
 }
-module.exports = { createReliability, latestWorkingContext, shellOutcome, instructions, currentTurnStart };
+module.exports = { createReliability, latestWorkingContext, shellOutcome, instructions, currentTurnStart, isCaptureMessage };

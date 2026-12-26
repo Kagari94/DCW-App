@@ -1,5 +1,5 @@
 const skills = require('./skills');
-const { chatTuning, appendReasoning } = require('./openRouterTuning');
+const { chatTuning } = require('./openRouterTuning');
 // ============================================
 // server/lib/toolCallLoop.js — model-agnostic tool-calling round-trip loop
 // ============================================
@@ -10,8 +10,6 @@ const { buildExpandedMessages } = require('./attachmentProcessor.js');
 const { defaultHttpAgent, getHttpsAgent } = require('./httpAgents.js');
 const { readCharacter } = require('./characters.js');
 const { isSimpleSocialTurn, requestContextStats } = require('./chatContext.js');
-const { StringDecoder } = require('node:string_decoder');
-const { InvalidModelOutputError, modelOutputState } = require('./modelOutput.js');
 const { createReliability, currentTurnStart } = require('./agent/reliability');
 const { fitContext } = require('./harness/context');
 
@@ -111,87 +109,24 @@ function streamOnce(requestBody, config, onContentDelta, onFirstDelta) {
         proxy: false, // else axios silently honors HTTP_PROXY/HTTPS_PROXY env
                       // vars — same reasoning as tools/handlers/web.js
     }).then(response => new Promise((resolve, reject) => {
-        let buffer = '';
-        let content = '';
-        let finishReason;
-        let publishedLength = 0;
-        let failed = false;
-        const decoder = new StringDecoder('utf8');
-        const toolCallAccumulator = {};
-        const reasoningDetails = [];
-
-        response.data.on('data', (chunk) => {
-            buffer += decoder.write(chunk);
-            const lines = buffer.split('\n');
-            buffer = lines.pop();
-
-            for (const line of lines) {
-                const trimmed = line.trim();
-                if (!trimmed.startsWith('data:')) continue;
-                const payload = trimmed.slice(5).trim();
-                if (payload === '[DONE]') continue;
-
-                let parsed;
-                try {
-                    parsed = JSON.parse(payload);
-                } catch {
-                    continue;
-                }
-
-                const choice = parsed.choices?.[0];
-                if (!choice) continue;
-                finishReason = choice.finish_reason || finishReason;
-                const delta = choice.delta || {};
-                appendReasoning(reasoningDetails, delta.reasoning_details);
-
-                if (delta.content) {
-                    content += delta.content;
-                    const state = modelOutputState(content);
-                    if (state === 'invalid') {
-                        failed = true;
-                        reject(new InvalidModelOutputError());
-                        response.data.destroy();
-                        return;
-                    }
-                    if (state === 'valid') {
-                        if (publishedLength === 0) onFirstDelta();
-                        if (onContentDelta) onContentDelta(content.slice(publishedLength));
-                        publishedLength = content.length;
-                    }
-                }
-
-                if (delta.tool_calls) {
-                    for (const tc of delta.tool_calls) {
-                        const idx = tc.index ?? 0;
-                        if (!toolCallAccumulator[idx]) {
-                            toolCallAccumulator[idx] = {
-                                id: tc.id,
-                                type: tc.type || 'function',
-                                function: { name: '', arguments: '' },
-                            };
-                        }
-                        if (tc.id) toolCallAccumulator[idx].id = tc.id;
-                        if (tc.function?.name) toolCallAccumulator[idx].function.name += tc.function.name;
-                        if (tc.function?.arguments) toolCallAccumulator[idx].function.arguments += tc.function.arguments;
-                    }
-                }
-            }
+        // Share the provider parser with Harness: byte boundaries, trailing SSE
+        // frames and reasoning separation must behave identically in both engines.
+        let message, settled = false, emitted = false;
+        const observer = require('./harness/modelStream').modelStream({
+            requireExpression: config.publicAnswerProtocol === 1, secret: config.API_KEY,
+            delta: text => { if (!emitted) { emitted = true;onFirstDelta(); }onContentDelta?.(text); },
+            complete: value => { message = value; },
         });
-
+        const fail = error => { if (settled) return;settled = true;reject(error);response.data.destroy(); };
+        response.data.on('data', chunk => { if (settled) return;try { observer.feed(chunk); } catch (error) { fail(error); } });
         response.data.on('end', () => {
-            if (failed) return;
-            if (!content && finishReason === 'length') { reject(new Error('The model reached its output limit before replying. Increase the total output limit or reduce thinking.')); return; }
-            const toolCalls = Object.keys(toolCallAccumulator).length > 0
-                ? Object.values(toolCallAccumulator)
-                : undefined;
-            if (content.length > publishedLength) {
-                if (publishedLength === 0) onFirstDelta();
-                if (onContentDelta) onContentDelta(content.slice(publishedLength));
-            }
-            resolve({ role: 'assistant', content: content || null, tool_calls: toolCalls, ...(reasoningDetails.length ? {reasoning_details: reasoningDetails} : {}) });
+            if (settled) return;
+            try { observer.finish();settled = true;resolve(message); } catch (error) { fail(error); }
         });
-
-        response.data.on('error', reject);
+        response.data.on('error', fail);
+        response.data.on('close', () => {
+            if (!settled) fail(Object.assign(Error('The model stream closed before completion.'), { code: config.signal?.aborted ? 'ABORT_ERR' : 'ECONNRESET' }));
+        });
     }));
 }
 
@@ -200,7 +135,8 @@ async function prepareMessages(messages, config) {
     // tool (like view_image) inject a new lean attachment mid-loop and have
     // it actually reach the model on the very next call, while what gets
     // persisted (`messages`, mutated below) stays lean path-only metadata.
-    const withDate = withCurrentDateTime(await buildExpandedMessages(messages));
+    const expanded = await buildExpandedMessages(messages, config.conversationId);
+    const withDate = withCurrentDateTime(expanded.map(({queuedMessageId,...message})=>message));
     let expandedMessages = withMemoryContext(withCharacterContext(withDate, config.characterId), config.memoryContext);
     const appearance = config.nativeAppearance;
     const outfitNote = appearance ? '\nNative character outfits: ' + JSON.stringify(appearance.outfits) +
@@ -218,6 +154,7 @@ async function prepareMessages(messages, config) {
         }
     }
 
+    if (config.publicAnswerProtocol === 1) expandedMessages = [{ ...expandedMessages[0], content: expandedMessages[0].content + require('./publicAnswer').instructions }, ...expandedMessages.slice(1)];
     return expandedMessages;
 }
 
@@ -225,24 +162,29 @@ async function callModel(messages, config, onContentDelta) {
     const agent = config.agentReliability;
     agent?.assertProgress();
     const toolDefinitions = isSimpleSocialTurn(messages) ? [] : (agent?.catalog.visible() || getToolDefinitions());
+    // Rebuild at the actual request boundary, including safe repair retries, so
+    // corrections accepted during a previous attempt can steer the next one.
+    const buildRequest = async () => {
+        config.consumeQueuedMessages?.();
+        const expandedMessages = await prepareMessages(messages, config);
 
-    const expandedMessages = await prepareMessages(messages, config);
-
-    let requestBody = {
-        ...chatTuning(config),
-        model: config.MODEL_NAME,
-        messages: expandedMessages,
-        tools: toolDefinitions.length > 0 ? toolDefinitions : undefined,
-        stream: true,
+        let requestBody = {
+            ...chatTuning(config),
+            model: config.MODEL_NAME,
+            messages: expandedMessages,
+            tools: toolDefinitions.length > 0 ? toolDefinitions : undefined,
+            stream: true,
+        };
+        if (agent) {
+            requestBody.messages[0] = { ...requestBody.messages[0], content: requestBody.messages[0].content + agent.instructions };
+            const window = await require('./harness/context').resolveContextWindow(config, config.signal);
+            requestBody = fitContext(requestBody, window, Math.min(config.activeRequestStart ?? Infinity,currentTurnStart(requestBody.messages)),
+                { workingContext: agent.workingContext() }).body;
+        }
+        if (config.DEBUG) console.log('AI request context:', requestContextStats(requestBody));
+        return requestBody;
     };
-    if (agent) {
-        requestBody.messages[0] = { ...requestBody.messages[0], content: requestBody.messages[0].content + agent.instructions };
-        const window = config.automation?.contextWindow || 32768;
-        requestBody.max_tokens = Math.min(requestBody.max_tokens || 8192, Math.floor(window / 4));
-        requestBody = fitContext(requestBody, window, currentTurnStart(requestBody.messages),
-            { workingContext: agent.workingContext() }).body;
-    }
-    if (config.DEBUG) console.log('AI request context:', requestContextStats(requestBody));
+    let requestBody=await buildRequest();
 
     // A dropped connection is only safely retryable while NOTHING has been
     // streamed to the client yet — once deltas are out, replaying the call
@@ -253,12 +195,17 @@ async function callModel(messages, config, onContentDelta) {
     try {
         return await streamOnce(requestBody, config, onContentDelta, markEmitted);
     } catch (err) {
+        if (err.code === 'INCOMPLETE_PUBLIC_ANSWER' && !emitted) {
+            requestBody=await buildRequest();
+            const retryBody = { ...requestBody, messages: [{ ...requestBody.messages[0], content: requestBody.messages[0].content + require('./publicAnswer').repair }, ...requestBody.messages.slice(1)] };
+            return await streamOnce(retryBody, config, onContentDelta, markEmitted);
+        }
         if (!isConnectionReset(err) || emitted) throw err;
 
         if (config.DEBUG) {
             console.log('🔁 Model stream dropped before any output, retrying once...');
         }
-        return await streamOnce(requestBody, config, onContentDelta, markEmitted);
+        return await streamOnce(await buildRequest(), config, onContentDelta, markEmitted);
     }
 }
 
@@ -273,7 +220,7 @@ async function callModel(messages, config, onContentDelta) {
 function runWithTools(messages, config, onContentDelta) {
     if (config.executionEngine === 'harness' && config.automation?.enabled !== false)
         return require('./harness/chat').runHarnessChat(messages, config, onContentDelta);
-    const agent = createReliability(messages, getToolDefinitions());
+    const agent = createReliability(messages, getToolDefinitions(config));
     return runToolLoop(messages, { ...config, agentReliability: agent }, onContentDelta, {
         callModel, toolHandlers: getToolHandlers(), maxIterations: MAX_ITERATIONS,
     });

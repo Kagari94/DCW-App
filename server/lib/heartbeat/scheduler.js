@@ -43,4 +43,5 @@ function createHeartbeatRegistry({ setTimer = setTimeout, clearTimer = clearTime
     }
     return { startHeartbeats, stopHeartbeats, refreshHeartbeat };
 }
-module.exports = { createHeartbeatRegistry };
+// Routes and runtime startup share this registry; tests can create their own.
+module.exports = { ...createHeartbeatRegistry(), createHeartbeatRegistry };

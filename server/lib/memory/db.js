@@ -265,5 +265,6 @@ function deleteConversationMemory(conversationId) {
     } catch (error) { connection.exec('ROLLBACK'); throw error; }
 }
 
-module.exports = { initializeMemoryDatabase, getDb, statement, memoryEpoch, memoryRevision,
+function closeMemoryDatabase() { if (db) { flushMetrics();db.close();db = undefined;statements.clear(); } }
+module.exports = { initializeMemoryDatabase, closeMemoryDatabase, getDb, statement, memoryEpoch, memoryRevision,
     touchMemory, onMemoryChange, metric, flushMetrics, deleteConversationMemory, DB_PATH, SCHEMA_VERSION };

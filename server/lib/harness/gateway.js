@@ -6,6 +6,7 @@ const { chatTuning } = require('../openRouterTuning');
 const { modelStream } = require('./modelStream');
 const { fitContext } = require('./context');
 const { providerError } = require('./providerError');
+const { consoleTools } = require('./schema');
 
 function sameSecret(actual, expected) {
     const a = Buffer.from(actual || '');
@@ -27,7 +28,7 @@ async function readJson(request) {
 // A per-task, authenticated loopback bridge. Actual provider credentials stay in
 // the parent backend. This is not exposed as an app route or a general HTTP proxy.
 async function createGateway({ config, key, signal, outfits, onRequest = () => {},
-    tools, callTool, prepareRequest, onDelta, onAssistant, contextWindow = 32768, onContext = () => {},
+    tools, callTool, prepareRequest, onDelta, onAssistant, onAnswerFailure = () => {}, contextWindow = 32768, onContext = () => {},
     onModelAttempt = () => {} }) {
     let requests = 0;
     let announceReady;
@@ -70,18 +71,23 @@ async function createGateway({ config, key, signal, outfits, onRequest = () => {
             const body = await readJson(req);
             if (!Array.isArray(body.messages) || body.model !== 'companion-model')
                 throw new Error('Invalid Harness model request.');
+            if (Array.isArray(body.tools)) body.tools = consoleTools(body.tools);
             const maxRequests = config.automation?.maxModelRequests || 24;
             if (++requests > maxRequests) throw new Error('Automation reached its model-request limit.');
             const tuning = chatTuning(config);
-            const maxTokens = Math.min(tuning.max_tokens || 8192, 65536, Math.floor(contextWindow / 4));
-            if (tuning.reasoning?.max_tokens >= maxTokens)
+            const maxTokens = tuning.max_tokens;
+            if (maxTokens !== undefined && tuning.reasoning?.max_tokens >= maxTokens)
                 throw new Error('Thinking budget exceeds the output space available in the model context window.');
             onRequest(requests);
             const prepared = prepareRequest ? await prepareRequest(body) : body;
             const { companionProtectedStart, companionRetainContext, companionWorkingContext, ...request } = prepared;
-            const fitted = fitContext({
-                ...request, ...tuning, model: config.MODEL_NAME, max_tokens: maxTokens,
-            }, contextWindow, companionProtectedStart ?? 1, companionRetainContext ? { workingContext: companionWorkingContext } : undefined);
+            // The SDK carrier has its own small budget. Never forward that as
+            // a hidden cap on the real model: blank means provider default.
+            const outgoing = { ...request, model: config.MODEL_NAME };
+            for(const name of ['max_tokens','max_completion_tokens','reasoning','reasoning_effort','thinking','temperature','top_p'])delete outgoing[name];
+            Object.assign(outgoing,tuning);
+            if (maxTokens === undefined) delete outgoing.max_tokens;else outgoing.max_tokens=maxTokens;
+            const fitted = fitContext(outgoing, contextWindow, companionProtectedStart ?? 1, companionRetainContext ? { workingContext: companionWorkingContext } : undefined);
             if (fitted.removed) onContext(fitted.removed);
             const upstream = await axios.post(config.AI_API_URL, fitted.body, {
                 headers: { 'Content-Type': 'application/json',
@@ -93,14 +99,14 @@ async function createGateway({ config, key, signal, outfits, onRequest = () => {
                 'Cache-Control': 'no-store' });
             upstream.data.on('error', () => res.destroy());
             let streamError;
-            const observer = modelStream({ delta: onDelta, complete: onAssistant });
+            const observer = modelStream({ delta: onDelta, complete: onAssistant, requireExpression: config.publicAnswerProtocol === 1, secret: config.API_KEY });
             upstream.data.on('data', chunk => {
                 try { observer.feed(chunk); }
-                catch (error) { streamError = error; upstream.data.destroy(error); }
+                catch (error) { streamError = error;if (error.code === 'INCOMPLETE_PUBLIC_ANSWER') onAnswerFailure(error);upstream.data.destroy(error); }
             });
             upstream.data.once('end', () => {
                 try { observer.finish(); }
-                catch (error) { streamError = error; res.destroy(error); }
+                catch (error) { streamError = error;if (error.code === 'INCOMPLETE_PUBLIC_ANSWER') onAnswerFailure(error);res.destroy(error); }
             });
             upstream.data.pipe(res);
             await new Promise(resolve => { res.once('finish', resolve); res.once('close', resolve); });

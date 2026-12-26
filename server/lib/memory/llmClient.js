@@ -22,7 +22,8 @@ function memoryTimeoutMs() {
 }
 
 async function callLlm(messages, config, { timeout = memoryTimeoutMs(), signal, maxTokens = 4096,
-    recordMetrics = true, responseFormat, reasoningEffort } = {}) {
+    recordMetrics = true, responseFormat, reasoningEffort, requestTuning,
+    beforeRequest = () => {}, onUsage = () => {} } = {}) {
     const requestConfig = {
         headers: {
             'Content-Type': 'application/json',
@@ -41,6 +42,7 @@ async function callLlm(messages, config, { timeout = memoryTimeoutMs(), signal, 
         model: config.MODEL_NAME,
         messages,
         stream: false,
+        ...requestTuning,
         max_tokens: maxTokens,
     };
     if (responseFormat) body.response_format = responseFormat;
@@ -48,8 +50,12 @@ async function callLlm(messages, config, { timeout = memoryTimeoutMs(), signal, 
     if (config.DEBUG) console.log(recordMetrics ? 'Background memory request context:' : 'Background analysis request context:', requestContextStats(body));
 
     async function send() {
+        // Scheduled checks reserve their daily allowance here so connection
+        // retries count as actual provider attempts, rather than free retries.
+        beforeRequest();
         if (recordMetrics) metric('llm_http_requests');
         const response = await axios.post(config.AI_API_URL, body, requestConfig);
+        onUsage(response.data.usage || {});
         if (recordMetrics && response.data.usage) {
             metric('input_tokens_reported', response.data.usage.prompt_tokens || 0);
             metric('output_tokens_reported', response.data.usage.completion_tokens || 0);

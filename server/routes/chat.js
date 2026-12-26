@@ -2,6 +2,7 @@
 // server/routes/chat.js — LM Studio chat completions, per-conversation
 // ============================================
 const express = require('express');
+const { resolveAttachment } = require('../lib/chatAttachments');
 const { keepAlive } = require('../lib/streamKeepalive');
 const { nativeAppearance } = require('../lib/nativeAppearance');
 const { validateConversationId } = require('../conversations');
@@ -10,6 +11,7 @@ const { pendingToolCalls } = require('../lib/toolLoop');
 const { readSystemPrompt } = require('../lib/systemPrompt');
 const { beginForeground } = require('../lib/memory/foreground');
 const { assertValidModelOutput } = require('../lib/modelOutput');
+const { completeScreenCall } = require('../lib/screenText');
 
 function conversationMatchesCharacter(conversation, selected) {
     if (conversation.characterId) return conversation.characterId === selected;
@@ -27,12 +29,13 @@ function executionEngine(req, config, pending) {
 
 function streamLifetime(res) {
     const controller = new AbortController();
+    if (res.destroyed || res.writableEnded) controller.abort();
     res.once('close', () => { if (!res.writableEnded) controller.abort(); });
     return controller.signal;
 }
 
 function preserveInterrupted(conversation, start, stopped) {
-    if (!stopped && !conversation.messages.slice(start).some(item => item.role === 'tool')) return false;
+    if (!stopped && !conversation.messages.slice(start).some(item => item.role === 'tool' || item.queuedMessageId)) return false;
     for (const call of pendingToolCalls(conversation.messages)) conversation.messages.push({
         role: 'tool', tool_call_id: call.id,
         content: JSON.stringify({ error: 'Task interrupted; this call did not report a final result. Check existing work before retrying.' }),
@@ -49,6 +52,7 @@ function makeRouter({
     runWithTools = require('../lib/toolCallLoop').runWithTools,
     memory = require('../lib/memory'),
     systemPrompt = readSystemPrompt,
+    screenAttachmentsRoot,
 } = {}) {
     const { listConversations, loadConversation, saveConversation, createConversation,
         deleteConversation, maybeSetTitle } = { ...require('../conversations'), ...store };
@@ -58,6 +62,7 @@ function makeRouter({
         return async (req, res) => {
             const id = validateConversationId(req.params.id ?? req.body?.conversationId);
             await withConversationLock(id, async () => {
+                if (res.destroyed || res.writableEnded) return;
                 const release = beginForeground();
                 try { return await handler(req, res); }
                 finally { release(); }
@@ -66,7 +71,28 @@ function makeRouter({
     }
 
     const router = express.Router();
+    const queue=require('../lib/chatQueue').createChatQueue({directory:store.queueDirectory,saveConversation,loadConversation});
     const currentPrompt = () => typeof systemPrompt === 'function' ? systemPrompt() : systemPrompt;
+
+    function queueConversation(req){
+        const conversation=loadConversation(validateConversationId(req.params.id));
+        if(!conversation)throw Object.assign(Error('Conversation not found.'),{status:404});
+        if(!conversationMatchesCharacter(conversation,getSettings().currentCharacter||null))throw Object.assign(Error('This conversation belongs to another companion.'),{status:409});
+        return conversation;
+    }
+    // Do not use the full-turn serialized wrapper here: an active model/tool
+    // holds that lock while the user must still be able to queue/edit corrections.
+    router.get('/conversations/:id/queue',(req,res)=>res.json(queue.snapshot(queueConversation(req))));
+    router.post('/conversations/:id/queue',(req,res)=>{
+        const conversation=queueConversation(req);
+        const result=queue.accept(conversation,req.body,getSettings().MAX_REQUEST_LENGTH);
+        if(req.body.mode==='interrupt'&&!queue.isActive(conversation.id)&&conversation.pendingTurn){
+            preserveInterrupted(conversation,conversation.pendingTurn.messageStart||1,true);saveConversation(conversation);
+        }
+        res.status(201).json(result);
+    });
+    router.patch('/conversations/:id/queue/:messageId',(req,res)=>res.json(queue.edit(queueConversation(req),validateConversationId(req.params.messageId),req.body.revision,req.body.text,getSettings().MAX_REQUEST_LENGTH)));
+    router.delete('/conversations/:id/queue/:messageId',(req,res)=>res.json(queue.remove(queueConversation(req),validateConversationId(req.params.messageId),Number(req.query.revision))));
 
 
     // Finalize the previous conversation when the user switches away.
@@ -100,7 +126,7 @@ function makeRouter({
         if (conversation && !conversationMatchesCharacter(conversation, getSettings().currentCharacter || null)) {
             return res.status(409).json({ error: 'This conversation belongs to another companion.' });
         }
-        deleteConversation(req.params.id);
+        queue.forget(req.params.id);deleteConversation(req.params.id);
         memory.deleteConversationMemory?.(req.params.id);
         res.json({ deleted: true });
     }));
@@ -108,6 +134,8 @@ function makeRouter({
     // Both entrypoints complete a reply or persist a pending screen capture.
     async function runTurnAndRespond({ conversation, toolConfig, sendEvent, CONFIG, messageCountBeforeThisTurn, userTextForMemoryJobs }) {
         toolConfig.onEvent = sendEvent;
+        toolConfig.activeRequestStart=conversation.pendingTurn?.messageStart ?? messageCountBeforeThisTurn;
+        toolConfig.consumeQueuedMessages=()=>queue.consume(conversation,sendEvent);
         const { message: finalMessage, uiEvents, needsScreenFrame, generatedFiles: runtimeFiles } = await runWithTools(
             conversation.messages,
             toolConfig,
@@ -123,13 +151,15 @@ function makeRouter({
             conversation.pendingTurn = {
                 memoryContext: toolConfig.memoryContext, memoryRevision: toolConfig.memoryRevision, userText: userTextForMemoryJobs,
                 toolCallId: needsScreenFrame.toolCallId,
+                screenRequest: needsScreenFrame.request || { operation: 'image' },
                 uiEvents: [...(conversation.pendingTurn?.uiEvents || []), ...(uiEvents || [])],
                 nativeAppearance: toolConfig.nativeAppearance,
                 executionEngine: toolConfig.executionEngine,
                 messageStart: conversation.pendingTurn?.messageStart ?? messageCountBeforeThisTurn,
             };
             saveConversation(conversation);
-            sendEvent({ type: 'need_screen_frame', toolCallId: needsScreenFrame.toolCallId, conversationId: conversation.id });
+            sendEvent({ type: 'need_screen_frame', toolCallId: needsScreenFrame.toolCallId, conversationId: conversation.id,
+                screenRequest: conversation.pendingTurn.screenRequest });
             return;
         }
 
@@ -155,6 +185,11 @@ function makeRouter({
         conversation.messages.push({
             role: 'assistant',
             content: reply,
+            // Final answers need the same reasoning replay data as tool calls.
+            // Keep these provider fields separate from displayed/spoken content.
+            ...(finalMessage.reasoning_details ? { reasoning_details: finalMessage.reasoning_details } : {}),
+            ...(typeof finalMessage.reasoning_content === 'string' ? { reasoning_content: finalMessage.reasoning_content } : {}),
+            ...(typeof finalMessage.reasoning === 'string' ? { reasoning: finalMessage.reasoning } : {}),
             ...(generatedFiles.length ? { generatedFiles } : {}),
         });
         const allUiEvents = [...(conversation.pendingTurn?.uiEvents || []), ...(uiEvents || [])];
@@ -184,15 +219,17 @@ function makeRouter({
 
     router.post('/chat', serialized(async (req, res) => {
         const CONFIG = getSettings();
-        const { message, conversationId, attachments, screenSessionActive } = req.body;
+        const { conversationId, screenSessionActive, queuedMessageId } = req.body;
+        let { attachments } = req.body;
+        let message=req.body.message;
 
-        if (!message || typeof message !== 'string') {
+        if (!queuedMessageId && (!message || typeof message !== 'string')) {
             return res.status(400).json({ error: 'Message is required.' });
         }
         if (!conversationId) {
             return res.status(400).json({ error: 'conversationId is required.' });
         }
-        if (message.length > CONFIG.MAX_REQUEST_LENGTH) {
+        if (typeof message==='string' && message.length > CONFIG.MAX_REQUEST_LENGTH) {
             return res.status(400).json({ error: `Request too long. Max ${CONFIG.MAX_REQUEST_LENGTH} characters.` });
         }
         if (attachments !== undefined && !Array.isArray(attachments)) {
@@ -210,6 +247,12 @@ function makeRouter({
         if (conversation.pendingTurn) {
             return res.status(409).json({ error: 'Finish the pending screen capture before sending another message.' });
         }
+        if (attachments?.length) {
+            attachments = await Promise.all(attachments.map(item =>
+                resolveAttachment(conversationId, item?.storedFilename, screenAttachmentsRoot)));
+        }
+        if(queuedMessageId){validateConversationId(queuedMessageId);message=queue.previewDispatch(conversation,queuedMessageId).text;}
+        if(message.length>CONFIG.MAX_REQUEST_LENGTH)return res.status(400).json({error:'Queued text exceeds the current message length limit.'});
         const engine = executionEngine(req, CONFIG);
         const signal = streamLifetime(res);
 
@@ -244,14 +287,12 @@ function makeRouter({
             if (attachments?.length) console.log('📎 Attachments:', attachments.map(a => a.filename));
         }
 
-        const userMessage = { role: 'user', content: message };
-        if (attachments && attachments.length > 0) {
-            userMessage.attachments = attachments;
-        }
-        conversation.messages.push(userMessage);
-        const messageCountBeforeThisTurn = conversation.messages.length - 1;
+        const messageCountBeforeThisTurn = conversation.messages.length;
+        const settleQueue=queue.attach(conversationId,()=>res.destroy());let queueCompleted=false;
 
         try {
+            if(queuedMessageId)queue.dispatch(conversation,queuedMessageId,sendEvent);
+            else conversation.messages.push({role:'user',content:message,...(attachments?.length?{attachments}:{})});
             // Built once per turn (facts always, retrieved chunks only if the
             // heuristic in retrieval.js thinks they're relevant) and threaded
             // through toolConfig so toolCallLoop.js can inject it fresh on every
@@ -262,11 +303,16 @@ function makeRouter({
             // THIS browser tab), not something the server can know or persist
             // on its own. tools/handlers/screen.js reads this to decide whether
             // view_screen can actually be fulfilled.
-            const toolConfig = { ...CONFIG, characterId: conversation.characterId || CONFIG.currentCharacter,
+            const toolConfig = { ...CONFIG, publicAnswerProtocol: req.headers['x-companion-answer-protocol'] === '1' ? 1 : 0,
+                characterId: conversation.characterId || CONFIG.currentCharacter,
                 executionEngine: engine, signal,
                 conversationId, memoryContext, memoryRevision: memory.getMemoryRevision?.(),
                 nativeAppearance: nativeAppearance(req.body.nativeAppearance ?? conversation.pendingTurn?.nativeAppearance, CONFIG.character),
-                screenSessionActive: Boolean(screenSessionActive) };
+                screenSessionActive: Boolean(screenSessionActive), screenTextProtocol: req.body.screenTextProtocol === 1 ? 1 : 0,
+                scheduledChecksProtocol: req.body.scheduledChecksProtocol === 1 ? 1 : 0,
+                installationProtocol: req.body.installationProtocol === 1 ? 1 : 0,
+                folderPreparationProtocol: req.body.folderPreparationProtocol === 1 ? 1 : 0,
+                installationLocal: ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress) };
 
             await runTurnAndRespond({
                 conversation,
@@ -276,6 +322,7 @@ function makeRouter({
                 messageCountBeforeThisTurn,
                 userTextForMemoryJobs: message,
             });
+            queueCompleted=true;
             res.end();
 
         } catch (error) {
@@ -284,7 +331,7 @@ function makeRouter({
                 console.error('Response:', error.response?.data);
             }
 
-            if (engine !== 'harness' || !preserveInterrupted(conversation, messageCountBeforeThisTurn, signal.aborted)) {
+            if ((engine!=='harness'&&!signal.aborted&&!conversation.messages.slice(messageCountBeforeThisTurn).some(item=>item.queuedMessageId)) || !preserveInterrupted(conversation, messageCountBeforeThisTurn, signal.aborted)) {
                 conversation.messages.length = messageCountBeforeThisTurn;
                 // A failed turn rolls back the prompt refresh too. Tool results
                 // retained after an interruption keep their actual prompt context.
@@ -299,9 +346,11 @@ function makeRouter({
             else if (error.response?.status === 404) errorMsg = '⚠️ Model not found. Check model name in settings.';
             else if (error.code === 'ECONNABORTED') errorMsg = '⚠️ Request timed out. AI server might be busy.';
 
+            conversation.lastError = { at: new Date().toISOString(), operation: 'chat', message: errorMsg.slice(0, 4000) };
+            saveConversation(conversation);
             sendEvent({ type: 'error', error: errorMsg });
             res.end();
-        }
+        } finally {settleQueue(queueCompleted,conversation.pendingTurn?.toolCallId);}
     }));
 
     // Resumes a conversation that paused on a `need_screen_frame` event. The
@@ -315,7 +364,6 @@ function makeRouter({
 
         if (!conversationId) return res.status(400).json({ error: 'conversationId is required.' });
         if (!toolCallId) return res.status(400).json({ error: 'toolCallId is required.' });
-        if (!attachment?.storedFilename) return res.status(400).json({ error: 'attachment is required.' });
 
         const conversation = loadConversation(conversationId);
         if (!conversation) return res.status(404).json({ error: 'Conversation not found.' });
@@ -327,6 +375,9 @@ function makeRouter({
         if (!pendingCall) {
             return res.status(409).json({ error: 'No matching pending tool call on this conversation — it may have already been resolved.' });
         }
+        let screenMessages;
+        try { screenMessages = await completeScreenCall(conversation, pendingCall, req.body, screenAttachmentsRoot); }
+        catch (error) { return res.status(error.status || 400).json({ error: error.message }); }
         const engine = executionEngine(req, CONFIG, conversation.pendingTurn);
         const signal = streamLifetime(res);
 
@@ -351,26 +402,23 @@ function makeRouter({
         // the same path any user-uploaded attachment already goes through —
         // no special-casing needed there since this went through the same
         // upload endpoint as a manual attach.
-        conversation.messages.push({
-            role: 'tool',
-            tool_call_id: toolCallId,
-            content: JSON.stringify({ ok: true, note: 'Screen frame captured — see below.' }),
-        });
-        conversation.messages.push({
-            role: 'user',
-            content: '[Screen frame captured]',
-            attachments: [attachment],
-        });
+        conversation.messages.push(...screenMessages);
+        const settleQueue=queue.attach(conversationId,()=>res.destroy(),pendingTurn?.toolCallId);let queueCompleted=false;
 
         try {
             const memoryContext = pendingTurn && pendingTurn.memoryRevision === memory.getMemoryRevision?.()
                 ? pendingTurn.memoryContext
                 : await buildMemoryContext(pendingTurn?.userText || '', conversationId, { characterId: conversation.characterId });
-            const toolConfig = { ...CONFIG, characterId: conversation.characterId || CONFIG.currentCharacter,
+            const toolConfig = { ...CONFIG, publicAnswerProtocol: req.headers['x-companion-answer-protocol'] === '1' ? 1 : 0,
+                characterId: conversation.characterId || CONFIG.currentCharacter,
                 executionEngine: engine, signal,
                 conversationId, memoryContext, memoryRevision: memory.getMemoryRevision?.(),
                 nativeAppearance: nativeAppearance(req.body.nativeAppearance ?? conversation.pendingTurn?.nativeAppearance, CONFIG.character),
-                screenSessionActive: Boolean(screenSessionActive) };
+                screenSessionActive: Boolean(screenSessionActive), screenTextProtocol: req.body.screenTextProtocol === 1 ? 1 : 0,
+                scheduledChecksProtocol: req.body.scheduledChecksProtocol === 1 ? 1 : 0,
+                installationProtocol: req.body.installationProtocol === 1 ? 1 : 0,
+                folderPreparationProtocol: req.body.folderPreparationProtocol === 1 ? 1 : 0,
+                installationLocal: ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress) };
 
             await runTurnAndRespond({
                 conversation,
@@ -380,6 +428,7 @@ function makeRouter({
                 messageCountBeforeThisTurn,
                 userTextForMemoryJobs: pendingTurn?.userText,
             });
+            queueCompleted=true;
             res.end();
 
         } catch (error) {
@@ -388,16 +437,18 @@ function makeRouter({
                 console.error('Response:', error.response?.data);
             }
 
-            if (engine !== 'harness' || !preserveInterrupted(conversation, messageCountBeforeThisTurn, signal.aborted)) {
+            if ((engine!=='harness'&&!signal.aborted&&!conversation.messages.slice(messageCountBeforeThisTurn).some(item=>item.queuedMessageId)) || !preserveInterrupted(conversation, messageCountBeforeThisTurn, signal.aborted)) {
                 conversation.messages.length = messageCountBeforeThisTurn;
                 conversation.messages[0] = previousSystemMessage;
                 conversation.pendingTurn = pendingTurn;
             }
             saveConversation(conversation);
 
+            conversation.lastError = { at: new Date().toISOString(), operation: 'screen continuation', message: String(error.message).slice(0, 4000) };
+            saveConversation(conversation);
             sendEvent({ type: 'error', error: `⚠️ AI Error: ${error.message}` });
             res.end();
-        }
+        } finally {settleQueue(queueCompleted,conversation.pendingTurn?.toolCallId);}
     }));
 
     router.use((error, req, res, next) => {

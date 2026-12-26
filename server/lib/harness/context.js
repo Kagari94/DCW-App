@@ -1,5 +1,6 @@
 const axios = require('axios');
 const { getHttpsAgent } = require('../httpAgents');
+const { isCaptureMessage } = require('../agent/reliability');
 
 const CHAT_PROMPT = 'Continue the current companion request.';
 const FALLBACK_WINDOW = 32768;
@@ -66,7 +67,13 @@ function estimatedTokens(value) {
 // untouched; no hidden summarizer request or extra billed model call is needed.
 function fitContext(body, contextWindow, protectedStart, retention) {
     const messages = body.messages;
-    const budget = contextWindow - body.max_tokens - Math.max(1024, Math.ceil(contextWindow * .05));
+    // An automatic estimate reserves working room only for history fitting; it
+    // is never sent as max_tokens. Explicit output settings pass through intact.
+    const reserve = body.max_tokens ?? Math.min(8192, Math.floor(contextWindow / 4));
+    const margin = Math.max(1024, Math.ceil(contextWindow * .05));
+    if (reserve + margin >= contextWindow)
+        throw new Error(`Automation output setting (${reserve} tokens) leaves no input space in the ${contextWindow}-token context. Increase the model context setting or reduce output tokens.`);
+    const budget = contextWindow - reserve - margin;
     const fixed = estimatedTokens({ ...body, messages: [] });
     const sizes = messages.map(estimatedTokens);
     let total = fixed + sizes.reduce((sum, size) => sum + size, 0);
@@ -89,7 +96,7 @@ function fitContext(body, contextWindow, protectedStart, retention) {
     const pending = new Set();
     for (let index = 1; index < messages.length; index++) {
         const item = messages[index];
-        if (item.role === 'user' && !pending.size && index <= protectedStart) boundaries.push(index);
+        if (item.role === 'user' && !isCaptureMessage(item) && !pending.size && index <= protectedStart) boundaries.push(index);
         for (const call of item.tool_calls || []) pending.add(call.id);
         if (item.role === 'tool') pending.delete(item.tool_call_id);
     }

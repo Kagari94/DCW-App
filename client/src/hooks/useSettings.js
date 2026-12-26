@@ -16,7 +16,6 @@ export default function useSettings(onSettingsChange) {
     const [settings, setSettings] = useState(null);
     const [characters, setCharacters] = useState([]);
     const [supportsProfiles, setSupportsProfiles] = useState(true);
-    const [voices, setVoices] = useState([]);
     const [pocketVoiceFiles, setPocketVoiceFiles] = useState([]);
     const [error, setError] = useState(null);
     const latest = useRef(null);
@@ -27,15 +26,14 @@ export default function useSettings(onSettingsChange) {
     useEffect(() => {
         const controller = new AbortController();
         const options = { signal: controller.signal };
-        Promise.all(['/api/settings', '/api/characters', '/api/voices', '/api/pocket-voices']
+        Promise.all(['/api/settings', '/api/characters', '/api/pocket-voices']
             .map(path => apiJson(path, options)))
-            .then(([data, charactersData, voicesData, pocketData]) => {
+            .then(([data, charactersData, pocketData]) => {
                 if (controller.signal.aborted) return;
                 latest.current = normalizeCharacterSettings(data);
                 setSettings(latest.current);
                 setCharacters(normalizeCharacterCatalog(charactersData.characters));
                 setSupportsProfiles(Object.hasOwn(data, 'character'));
-                setVoices(voicesData.voices || []);
                 setPocketVoiceFiles(pocketData.voices || []);
             }).catch(error => { if (!controller.signal.aborted) setError(error.message); });
         return () => controller.abort();
@@ -120,7 +118,7 @@ export default function useSettings(onSettingsChange) {
         setPocketVoiceFiles(list.voices || []);
         return data;
     }
-    return { settings, characters, supportsProfiles, voices, pocketVoiceFiles, error, setError,
+    return { settings, characters, supportsProfiles, pocketVoiceFiles, error, setError,
         saveSetting, uploadCharacter, createCharacterFromExisting, updateCharacter, removeCharacter,
         uploadCharacterAnimation, uploadCharacterImage, uploadVoice };
 }

@@ -154,11 +154,11 @@ function App() {
             const replyId = ++voiceReplyRef.current;
             const clean = cleanTextForVoice(text);
             try {
-                if (settings?.ttsBackend === 'pocket-tts' && settings?.pocketTts?.streaming) {
+                if (settings?.pocketTts?.streaming) {
                     resetPlaybackSchedule({ onAnalyser: startLipSync });
                     getVoiceSentences(clean, { done: true }).sentences.forEach(enqueueSentence);
                     await waitForPlaybackToFinish();
-                } else await playVoice(clean, { voice: settings?.voice || 'af_bella', onAnalyser: startLipSync });
+                } else await playVoice(clean, { onAnalyser: startLipSync });
             }
             finally { if (replyId === voiceReplyRef.current) stopLipSync(); }
         },
@@ -278,7 +278,7 @@ function App() {
         }
 
         const character = characterRef.current;
-        const streamingVoiceEnabled = settings?.ttsBackend === 'pocket-tts' && settings?.pocketTts?.streaming;
+        const streamingVoiceEnabled = settings?.pocketTts?.streaming;
 
         if (!tagsHandledRef.current) {
             const expression = extractTag(rawTextSoFar, 'expression');
@@ -328,7 +328,6 @@ function App() {
             const replyId = ++voiceReplyRef.current;
             const cleanText = cleanTextForVoice(rawTextSoFar);
             playVoice(cleanText, {
-                voice: settings?.voice || 'af_bella',
                 onAnalyser: (analyser) => startLipSync(analyser),
             }).then(() => {
                 if (replyId === voiceReplyRef.current) stopLipSync();

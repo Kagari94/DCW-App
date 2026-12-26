@@ -54,7 +54,11 @@ class HarnessTransport {
                 }
             }
         });
-        child.stderr.on('data', chunk => { this.tail = (this.tail + chunk.toString()).slice(-8000); });
+        const diagnostic = require('../diagnostic-logs.cjs').getLogs().open('Harness', 'runtime-' + (child.pid || 'starting'));
+        const stderrDecoder = new (require('node:string_decoder').StringDecoder)('utf8');
+        child.stderr.on('data', chunk => { const text = stderrDecoder.write(chunk);this.tail = (this.tail + text).slice(-8000);diagnostic.write(text); });
+        child.once('error', error => diagnostic.write('Runtime failed to start: ' + error.message + '\n'));
+        child.once('close', (code, signal) => { diagnostic.write(stderrDecoder.end());diagnostic.write('Exit: ' + code + ' signal: ' + signal + '\n');diagnostic.close(); });
         child.on('error', error => this.fail(error));
         child.on('exit', code => this.fail(new Error(`Harness exited (${code}). ${this.tail.slice(-1800)}`)));
         child.stdin.on('error', error => this.fail(error));

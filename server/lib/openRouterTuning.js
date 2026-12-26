@@ -1,4 +1,5 @@
-// OpenRouter chat-only tuning. Defaults deliberately add no request parameters.
+// Output space applies to every chat provider; reasoning/sampling remain
+// OpenRouter-specific. One saved field owns the displayed/requested token limit.
 const MODES = new Set(['default', 'off', 'auto', 'effort', 'budget']);
 const EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 function invalid(message) { throw Object.assign(new Error(message), { status: 400 }); }
@@ -6,7 +7,7 @@ function validateTuning(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) invalid('Invalid OpenRouter tuning.');
     const result = { reasoningMode: value.reasoningMode ?? 'default', reasoningEffort: value.reasoningEffort ?? 'medium' };
     if (!MODES.has(result.reasoningMode) || !EFFORTS.has(result.reasoningEffort)) invalid('Choose a valid OpenRouter thinking mode and effort.');
-    for (const [key, min, max, integer] of [['reasoningBudget', 1, 1048575, true], ['maxTokens', 1, 1048576, true], ['temperature', 0, 2, false], ['topP', 0, 1, false]]) {
+    for (const [key, min, max, integer] of [['reasoningBudget', 1, Infinity, true], ['maxTokens', 1, Infinity, true], ['temperature', 0, 2, false], ['topP', 0, 1, false]]) {
         const n = value[key];
         if (n === undefined || n === null) continue;
         if (typeof n !== 'number' || !Number.isFinite(n) || n < min || n > max || (integer && !Number.isInteger(n))) invalid(`Invalid OpenRouter ${key}.`);
@@ -19,11 +20,11 @@ function isOpenRouter(url) {
     try { const u = new URL(url); return u.protocol === 'https:' && u.hostname === 'openrouter.ai'; } catch { return false; }
 }
 function chatTuning(config) {
-    if (config.llm?.provider !== 'custom' || !isOpenRouter(config.AI_API_URL)) return {};
-    const saved = config.llm.providers?.custom?.openRouter;
+    const saved = config.llm?.providers?.[config.llm.provider]?.openRouter;
     if (!saved) return {};
     const value = validateTuning(saved), result = {};
     if (value.maxTokens !== undefined) result.max_tokens = value.maxTokens;
+    if (config.llm.provider !== 'custom' || !isOpenRouter(config.AI_API_URL)) return result;
     if (value.temperature !== undefined) result.temperature = value.temperature;
     if (value.topP !== undefined) result.top_p = value.topP;
     switch (value.reasoningMode) {

@@ -71,26 +71,44 @@ function assertUrlShape(urlString) {
         throw new Error(`Port ${parsed.port} is not allowed — only default http/https ports (80/443) are permitted.`);
     }
     const host = parsed.hostname.toLowerCase();
-    if (host === 'localhost') {
+    const ip = host.replace(/^\[|\]$/g, '');
+    if (parsed.username || parsed.password || host === 'localhost' ||
+        ipaddr.isValid(ip) && isDisallowedIp(ip)) {
         throw new Error('Fetching local/internal addresses is not allowed.');
     }
 }
 
-async function fetchUrl({ url }, { signal } = {}) {
+// Shared by chat and scheduled checks. Literal IPs and every redirect need the
+// same validation as DNS connections; lookup alone cannot guard an IP literal.
+async function fetchPublicPage(url, { signal, scope = () => true, headers = {}, request = axios.get } = {}) {
     if (!url || typeof url !== 'string') {
         throw new Error('A valid http(s) URL is required.');
     }
     assertUrlShape(url);
-
-    const response = await axios.get(url, {
+    if (!scope(url)) throw new Error('The URL is outside the approved task sources.');
+    const response = await request(url, {
         timeout: 10000,
         maxContentLength: 5 * 1024 * 1024, // 5MB ceiling — don't try to download huge files
+        maxRedirects: 5,
+        beforeRedirect: options => {
+            const target = options.href || `${options.protocol}//${options.hostname}${options.port ? ':' + options.port : ''}${options.path}`;
+            assertUrlShape(target);
+            if (!scope(target)) throw new Error('Redirect is outside the approved task sources.');
+        },
         signal,
-        headers: { 'User-Agent': USER_AGENT },
+        headers: { 'User-Agent': USER_AGENT, ...headers },
         responseType: 'text',
+        validateStatus: status => status >= 200 && status < 300 || status === 304,
         ...SAFE_REQUEST_OPTS,
     });
+    const finalUrl = response.request?.res?.responseUrl || response.config?.url || url;
+    assertUrlShape(finalUrl);
+    if (!scope(finalUrl)) throw new Error('The final URL is outside the approved task sources.');
+    return { ...response, finalUrl };
+}
 
+async function fetchUrl({ url }, { signal } = {}) {
+    const response = await fetchPublicPage(url, { signal });
     const $ = cheerio.load(response.data);
     const published = $('meta[property="article:published_time"], meta[name="date"], meta[itemprop="datePublished"]').first().attr('content');
     const publishedTime = Date.parse(published);
@@ -133,7 +151,7 @@ async function webSearch({ query }, config) {
         return searchSearxng(query, searchConfig.searxngUrl);
     }
     if (provider === 'brave') {
-        return searchBrave(query, searchConfig.apiKey);
+        return { error: 'Brave Search is unavailable. Select SearXNG or DuckDuckGo in Settings.' };
     }
     if (provider === 'duckduckgo') {
         return searchDuckDuckGo(query);
@@ -239,4 +257,4 @@ const handlers = {
     fetch_url: fetchUrl,
 };
 
-module.exports = { definitions, handlers, source: 'Web' };
+module.exports = { definitions, handlers, source: 'Web', fetchPublicPage, assertUrlShape };

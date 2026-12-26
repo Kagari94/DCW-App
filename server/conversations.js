@@ -80,7 +80,7 @@ function createConversationStore(CONV_DIR, io = fs) {
         if (io.existsSync(filePath)) io.unlinkSync(filePath);
     }
 
-    return { listConversations, loadConversation, saveConversation, createConversation, deleteConversation };
+    return { listConversations, loadConversation, saveConversation, createConversation, deleteConversation, queueDirectory:path.join(CONV_DIR,'queued') };
 }
 
 // Auto-title from the first user message, truncated

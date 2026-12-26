@@ -41,4 +41,15 @@ function validators(definitions) {
     };
 }
 
-module.exports = { presentation, validators };
+// Keep SDK validation and the plugin guard. Hide escalation options the app
+// cannot honor from the model's public shell-tool descriptions.
+function consoleTools(tools) {
+    return tools.map(tool => {
+        if (!['pwsh', 'bash'].includes(tool.function?.name)) return tool;
+        const parameters = { ...tool.function.parameters, properties: { ...tool.function.parameters?.properties } };
+        delete parameters.properties.sandbox_permissions;delete parameters.properties.justification;
+        if (parameters.required) parameters.required = parameters.required.filter(key => !['sandbox_permissions', 'justification'].includes(key));
+        return { ...tool, function: { ...tool.function, parameters } };
+    });
+}
+module.exports = { presentation, validators, consoleTools };

@@ -15,7 +15,7 @@ async function fixture(t, respond) {
     });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     t.after(() => new Promise(resolve => server.close(resolve)));
-    return { config: { AI_API_URL: `http://127.0.0.1:${server.address().port}/v1/chat/completions`, MODEL_NAME: 'fixture' },
+    return { config: { AI_API_URL: `http://127.0.0.1:${server.address().port}/v1/chat/completions`, MODEL_NAME: 'fixture', automation: { contextWindow: 131072 } },
         calls: () => calls };
 }
 const messages = () => [{ role: 'system', content: 'Companion.' }, { role: 'user', content: 'Hello' }];

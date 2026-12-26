@@ -15,6 +15,7 @@ function getWorker() {
 }
 
 function startMemoryWorker() { getWorker().start(); }
+function stopMemoryWorker() { worker?.stop(); }
 function resumeMemoryJobs() { return worker?.retryFailed() || 0; }
 
 async function buildMemoryContext(userText, currentConversationId, options = {}, attempt = 0) {
@@ -63,4 +64,4 @@ function finalizeIfSwitchingAway(previousConversation) {
 }
 
 module.exports = { buildMemoryContext, runBackgroundMemoryJobs,
-    finalizeIfSwitchingAway, startMemoryWorker, resumeMemoryJobs, deleteConversationMemory, getMemoryRevision: memoryRevision };
+    finalizeIfSwitchingAway, startMemoryWorker, stopMemoryWorker, resumeMemoryJobs, deleteConversationMemory, getMemoryRevision: memoryRevision };

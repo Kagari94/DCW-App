@@ -1,8 +1,8 @@
 {
   "private": true,
   "scripts": {
-    "start": "node server/index.js",
-    "dev:server": "node --watch server/index.js",
+    "start": "node server/start.cjs",
+    "dev:server": "node --watch server/start.cjs",
     "dev:client": "npm run dev --prefix client",
     "check": "node scripts/check-server.js",
     "memory:check": "node scripts/check-memory.js",
@@ -13,7 +13,7 @@
     "build": "npm run build --prefix client"
   },
   "engines": {
-    "node": ">=22.13.0"
+    "node": ">=24.9.0"
   },
   "dependencies": {
     "@huggingface/transformers": "^4.2.0",
@@ -26,7 +26,6 @@
     "docx": "^9.7.1",
     "express": "^5.2.1",
     "ipaddr.js": "^2.5.0",
-    "kokoro-js": "^1.2.1",
     "mammoth": "^1.12.2",
     "multer": "^2.2.0",
     "pdf-parse": "^2.4.5",

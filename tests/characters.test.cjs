@@ -19,7 +19,7 @@ function fixture(t) {
         store: createCharacterStore({ charactersDir, voicesDir }) };
 }
 
-const voice = { backend: 'pocket-tts', kokoro: 'af_nova', pocket: 'Hsin.safetensors' };
+const voice = { pocket: 'Hsin.safetensors' };
 
 test('existing VRMs get separate persistent profiles without moving the model or voice', t => {
     const { charactersDir, voicesDir, store } = fixture(t);
@@ -28,11 +28,11 @@ test('existing VRMs get separate persistent profiles without moving the model or
     const first = store.createCharacter({ name: 'Hsin', personality: 'Warm and curious.',
         legacyFile: 'Hsin Default.vrm', voice });
     const second = store.createCharacter({ name: 'Other', legacyFile: 'Hsin Default.vrm',
-        voice: { ...voice, backend: 'kokoro' } });
+        voice });
     assert.notEqual(first.id, second.id);
     assert.equal(first.modelUrl, '/models/characters/Hsin%20Default.vrm');
     assert.equal(store.readCharacter(first.id).personality, 'Warm and curious.');
-    assert.equal(store.readCharacter(second.id).voice.backend, 'kokoro');
+    assert.deepEqual(store.readCharacter(second.id).voice, voice);
     assert.equal(fs.readFileSync(path.join(charactersDir, 'Hsin Default.vrm'), 'utf8'), 'model');
     assert.equal(fs.readFileSync(path.join(voicesDir, 'Hsin.safetensors'), 'utf8'), 'voice');
     assert.equal(store.listCharacters().length, 3); // two profiles and the selectable loose VRM
@@ -57,10 +57,9 @@ test('uploaded profiles use nested URLs, shared voice references and optional an
     assert.equal(created.modelUrl, `/models/characters/${id}/model.vrm`);
     assert.deepEqual(created.animations.map(item => item.name), ['flourish_bow', 'wave']);
     assert.equal(created.animations[1].url, `/models/characters/${id}/animations/wave.vrma`);
-    assert.equal(store.profileVoiceSettings({ ttsBackend: 'kokoro', voice: 'af_bella', pocketTts: { streaming: true } }, created).pocketTts.voice,
+    assert.equal(store.profileVoiceSettings({ pocketTts: { streaming: true } }, created).pocketTts.voice,
         'http://127.0.0.1:3000/voices/Hsin.safetensors');
-    assert.equal(store.voiceFromSettings({ ttsBackend: 'pocket-tts', voice: 'af_nova',
-        pocketTts: { voice: 'http://localhost:3000/voices/Hsin.safetensors' } }).pocket,
+    assert.equal(store.voiceFromSettings({ pocketTts: { voice: 'http://localhost:3000/voices/Hsin.safetensors' } }).pocket,
     'http://localhost:3000/voices/Hsin.safetensors');
     assert.equal(fs.existsSync(path.join(charactersDir, id, 'character.json')), true);
 });
@@ -78,23 +77,38 @@ test('switching companions restores each voice and leaves shared TTS options int
     const first = store.createCharacter({ name: 'First', legacyFile: 'base.vrm', voice });
     const second = store.createCharacter({ name: 'Second', legacyFile: 'base.vrm',
         voice: { backend: 'kokoro', kokoro: 'af_bella', pocket: '' } });
-    const settings = createSettingsStore({ settingsPath: path.join(root, 'settings.json'), characters: store });
-    settings.updateSettings({ currentCharacter: first.id });
+    const settingsPath = path.join(root, 'settings.json');
+    const secondPath = path.join(store.directoryFor(second.id), 'character.json');
+    const firstPath = path.join(store.directoryFor(first.id), 'character.json');
+    const oldFirst = { ...JSON.parse(fs.readFileSync(firstPath)), voice: { backend: 'kokoro', kokoro: 'af_bella', ...voice } };
+    const oldSecond = { ...JSON.parse(fs.readFileSync(secondPath)), voice: { backend: 'kokoro', kokoro: 'af_bella' } };
+    fs.writeFileSync(firstPath, JSON.stringify(oldFirst));
+    fs.writeFileSync(secondPath, JSON.stringify(oldSecond));
+    fs.writeFileSync(settingsPath, JSON.stringify({ ttsBackend: 'kokoro', voice: 'af_bella',
+        currentCharacter: first.id, pocketTts: { voice: 'global.safetensors', streaming: true, quantization: 'int8' } }));
+    const settings = createSettingsStore({ settingsPath, characters: store });
+    assert.equal(settings.getSettings().pocketTts.voice, voice.pocket);
+    assert.deepEqual(JSON.parse(fs.readFileSync(firstPath)), oldFirst);
+    assert.equal(Object.hasOwn(settings.getSettings(), 'ttsBackend'), false);
+    assert.equal(Object.hasOwn(settings.getSettings(), 'voice'), false);
     settings.updateSettings({ pocketTts: { voice: 'http://lan-host:3000/voices/new.safetensors' } });
     assert.equal(settings.getSettings().pocketTts.voice, 'http://lan-host:3000/voices/new.safetensors');
     assert.equal(settings.getSettings().pocketTts.baseUrl, 'http://localhost:8000');
     assert.equal(store.readCharacter(first.id).voice.pocket, 'http://lan-host:3000/voices/new.safetensors');
     settings.updateSettings({ currentCharacter: second.id });
-    assert.equal(settings.getSettings().ttsBackend, 'kokoro');
-    settings.updateSettings({ voice: 'af_sky' });
+    assert.equal(settings.getSettings().pocketTts.voice, '');
+    settings.updateSettings({ pocketTts: { voice: 'second.safetensors' } });
+    assert.deepEqual(JSON.parse(fs.readFileSync(secondPath)).voice, { pocket: 'second.safetensors' });
     settings.updateSettings({ currentCharacter: first.id });
-    assert.equal(settings.getSettings().voice, 'af_nova');
-    assert.equal(settings.getSettings().ttsBackend, 'pocket-tts');
+    assert.deepEqual(JSON.parse(fs.readFileSync(firstPath)).voice, { pocket: 'http://lan-host:3000/voices/new.safetensors' });
+    assert.equal(settings.getSettings().pocketTts.voice, 'http://lan-host:3000/voices/new.safetensors');
     settings.updateSettings({ currentCharacter: second.id });
-    assert.equal(settings.getSettings().voice, 'af_sky');
+    assert.equal(settings.getSettings().pocketTts.voice, 'second.safetensors');
+    assert.equal(settings.getSettings().pocketTts.streaming, true);
+    assert.equal(settings.getSettings().pocketTts.quantization, 'int8');
     settings.updateSettings({ currentCharacter: 'base.vrm' });
-    assert.equal(settings.getSettings().voice, 'af_bella');
-    assert.equal(settings.getSettings().ttsBackend, 'kokoro');
+    assert.equal(settings.getSettings().pocketTts.voice, 'global.safetensors');
+    assert.equal(Object.hasOwn(JSON.parse(fs.readFileSync(settingsPath)), 'ttsBackend'), false);
 });
 
 test('character context is fresh for each call and leaves saved messages unchanged', () => {
@@ -127,7 +141,7 @@ test('removing a selected companion restores another profile and preserves share
     const updated = settings.removeCharacter(first.id);
     assert.equal(updated.currentCharacter, next.id);
     assert.equal(updated.character.id, next.id);
-    assert.equal(updated.voice, 'af_sky');
+    assert.equal(updated.pocketTts.voice, '');
     assert.equal(updated.backgroundColor, '#123456');
     assert.equal(updated.pocketTts.streaming, true);
     assert.equal(fs.existsSync(directory), false);
@@ -160,7 +174,7 @@ test('failed removal restores the original selection without changing profile vo
     const { root, charactersDir, store } = fixture(t);
     fs.writeFileSync(path.join(charactersDir, 'base.vrm'), 'model');
     const first = store.createCharacter({ name: 'First', legacyFile: 'base.vrm', voice });
-    const second = store.createCharacter({ name: 'Second', legacyFile: 'base.vrm', voice: { ...voice, kokoro: 'af_sky' } });
+    const second = store.createCharacter({ name: 'Second', legacyFile: 'base.vrm', voice: { pocket: 'second.safetensors' } });
     const settings = createSettingsStore({ settingsPath: path.join(root, 'settings.json'),
         characters: { ...store, removeCharacter: () => { throw new Error('File is locked.'); } } });
     settings.updateSettings({ currentCharacter: first.id });
@@ -168,7 +182,7 @@ test('failed removal restores the original selection without changing profile vo
     assert.throws(() => settings.removeCharacter(first.id), /File is locked/);
     assert.deepEqual(settings.getSettings(), before);
     assert.deepEqual(store.readCharacter(first.id).voice, voice);
-    assert.equal(store.readCharacter(second.id).voice.kokoro, 'af_sky');
+    assert.equal(store.readCharacter(second.id).voice.pocket, 'second.safetensors');
 });
 
 test('removal rejects traversal and junctions outside the character library', t => {

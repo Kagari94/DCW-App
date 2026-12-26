@@ -1,15 +1,35 @@
 // Loaded only by the pinned background Harness runtime, never by the normal chat loop.
 import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
+import path from 'node:path';
 
-const runtimeRequire = createRequire(new URL('../../harness-runtime/package.json', import.meta.url));
+// The parent pins the runtime location; isolated upgrade checks use their own
+// dependency graph rather than mixing tools from the live installed version.
+const runtimeRequire = createRequire(process.env.COMPANION_HARNESS_RUNTIME
+    ? path.join(process.env.COMPANION_HARNESS_RUNTIME, 'package.json') : new URL('../../harness-runtime/package.json', import.meta.url));
 const { defineTool, validateJsonSchemaValue, assertSupportedJsonSchema } = await import(pathToFileURL(runtimeRequire.resolve('@deepseek-ai/dsh-tools')).href);
 import schemaBridge from './schema.js';
+
+const fullAccess = process.env.DSH_PERMISSION_MODE === 'danger-full-access';
+const windowsAccess = process.platform === 'win32' && !fullAccess ? await Promise.all([
+    import(pathToFileURL(runtimeRequire.resolve('@deepseek-ai/dsh-sandbox-windows-acl')).href),
+    import('./windowsWritableRoots.mjs'),
+    import('./externalAclGrant.mjs'),
+    import('./consoleState.js'),
+]) : null;
 
 export const name = 'companion-prototype';
 export const inject = ['tools'];
 
 export function apply(ctx) {
+    if (windowsAccess) {
+        const [acl, { installWindowsWritableRoots }, { externalGrantFactory }, { default: consoleState }] = windowsAccess;
+        ctx.inject(['sandbox'], scope => installWindowsWritableRoots(scope, { ...acl,
+            AclWriteGrant: externalGrantFactory(acl, process.env.COMPANION_HARNESS_RUNTIME || fileURLToPath(new URL('../../harness-runtime/', import.meta.url)), process.env.COMPANION_HARNESS_GRANTS_DIRECTORY) }, {
+            report: state => consoleState.writeConsoleState(process.env.COMPANION_HARNESS_CONSOLE_STATUS, state),
+            warn: text => ctx.logger.warn('%s', text),
+        }));
+    }
     const chat = process.env.COMPANION_HARNESS_MODE === 'chat';
     const allowed = new Set(['pwsh', 'bash']);
     if (chat) {
@@ -76,6 +96,6 @@ export function apply(ctx) {
         if (exec.arguments?.sandbox_permissions && exec.arguments.sandbox_permissions !== 'use_default')
             return { kind: 'deny', reason: 'Sandbox escalation is disabled in automation.' };
         // Use Harness's audited one-shot approval service, answered by our ACP client.
-        return { kind: 'ask', reason: 'Run this exact command inside the prototype workspace sandbox.' };
+        return { kind: 'ask', reason: fullAccess ? 'Run this exact command with Full access.' : 'Run this exact command inside the workspace sandbox.' };
     });
 }

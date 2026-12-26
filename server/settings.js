@@ -1,3 +1,4 @@
+const { writeJsonAtomic } = require('./lib/atomicJson');
 // ============================================
 // server/settings.js — persistent runtime settings, overriding config.js defaults
 // ============================================
@@ -81,7 +82,6 @@ function baseSeed() {
         stockMonitor: require('./lib/stocks/config').DEFAULTS,
         currentCharacter: null,
         backgroundColor: '#1a1a1a',
-        voice: 'af_bella',
         lighting: {
             key: { color: '#ffd5aa', intensity: 1.2 },
             fill: { color: '#aaaaff', intensity: 0.6 },
@@ -95,7 +95,6 @@ function baseSeed() {
             whisperModel: 'Xenova/whisper-base.en',
             wakeWordPollModel: 'Xenova/whisper-tiny.en',
         },
-        ttsBackend: 'kokoro',
         pocketTts: {
             baseUrl: 'http://localhost:8000',
             voice: '',
@@ -104,13 +103,50 @@ function baseSeed() {
         },
         webSearch: {
             provider: 'searxng', // self-hosted, no key/card needed — see web.js
-            apiKey: '',
             searxngUrl: 'http://localhost:8888',
         },
         fileAccess: {
             rootPath: '',
         },
+        // Desktop roaming's behaviour model: a provider from llm.providers plus
+        // its own (small) model name. 'off' = the app's local picker only.
+        roaming: { provider: 'off', model: '' },
     };
+}
+
+// ---- Secrets stay on the server ----
+// Saved API keys and tokens are only used by the backend (inference, vision,
+// Pi service). HTTP responses carry '' plus a "<field>Set" flag instead, so a
+// leaked app token or a future remote client cannot read them back. On save,
+// an empty value keeps the stored secret (clients never hold it), and
+// "<field>Clear: true" removes it explicitly.
+const TOP_LEVEL_SECRETS = ['API_KEY', 'PI_APP_TOKEN'];
+function redactField(object, field) {
+    if (!object || typeof object !== 'object' || !Object.hasOwn(object, field)) return;
+    object[`${field}Set`] = Boolean(object[field]);
+    object[field] = '';
+}
+function publicSettings(settings) {
+    const out = structuredClone(settings);
+    for (const provider of Object.values(out.llm?.providers || {})) redactField(provider, 'apiKey');
+    redactField(out.cameraGatekeeper, 'apiKey');
+    redactField(out.webSearch, 'apiKey');
+    for (const key of TOP_LEVEL_SECRETS) redactField(out, key);
+    // remote = the behaviour model's summary would leave this PC (UI notice).
+    const roaming = require('./lib/roaming/behaviour');
+    out.roaming = { ...roaming.sanitiseRoamingSetting(out.roaming),
+        remote: Boolean(roaming.behaviourConfig(settings)?.remote) };
+    return out;
+}
+function keepSecret(patch, current, field = 'apiKey') {
+    if (!patch || typeof patch !== 'object') return patch;
+    const next = { ...patch };
+    const clear = next[`${field}Clear`] === true;
+    delete next[`${field}Clear`];
+    delete next[`${field}Set`];
+    if (clear) next[field] = '';
+    else if (next[field] === '' && current?.[field]) delete next[field]; // merge keeps the stored one
+    return next;
 }
 
 function createSettingsStore({ settingsPath = SETTINGS_PATH, characters = characterStore } = {}) {
@@ -119,15 +155,28 @@ function createSettingsStore({ settingsPath = SETTINGS_PATH, characters = charac
         const dir = path.dirname(settingsPath);
         if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
         if (!fs.existsSync(settingsPath)) {
-            fs.writeFileSync(settingsPath, JSON.stringify(baseSeed(), null, 2));
+            writeJsonAtomic(settingsPath, baseSeed());
         }
     }
 
     function getSettings() {
         ensureSettingsFile();
         const overrides = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+        // Brave Search was retired; its key has no remaining use. Remove it from
+        // disk once rather than keep returning an unredacted secret to clients.
+        if (overrides.webSearch && Object.hasOwn(overrides.webSearch, 'apiKey')) {
+            delete overrides.webSearch.apiKey;
+            writeJsonAtomic(settingsPath, overrides);
+        }
         const seed = baseSeed();
         const settings = { ...defaults, ...seed, ...overrides };
+        // Ignore retired synthesis fields in existing settings. The remaining
+        // Pocket settings already carry the user's output, streaming and precision.
+        delete settings.ttsBackend;
+        delete settings.voice;
+        const { registerSecret } = require('./lib/diagnostic-logs.cjs');
+        registerSecret(settings.API_KEY);
+        for (const provider of Object.values(settings.llm?.providers || {})) registerSecret(provider?.apiKey);
         settings.pocketTts = { ...seed.pocketTts, ...overrides.pocketTts };
         settings.stockMonitor = require('./lib/stocks/config').validateMonitor(overrides.stockMonitor);
         let character = null;
@@ -139,9 +188,24 @@ function createSettingsStore({ settingsPath = SETTINGS_PATH, characters = charac
     function updateSettings(partial) {
         ensureSettingsFile();
         const current = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+        // Top-level secrets come from config/derivation, never from a client echo.
+        partial = { ...partial };
+        for (const key of TOP_LEVEL_SECRETS) {
+            delete partial[`${key}Set`];
+            if (partial[key] === '') delete partial[key];
+        }
         let merged = { ...current, ...partial };
+        delete merged.ttsBackend;
+        delete merged.voice;
+        if (merged.webSearch?.apiKey !== undefined) {
+            merged.webSearch = { ...merged.webSearch };
+            delete merged.webSearch.apiKey;
+        }
         if (Object.prototype.hasOwnProperty.call(partial, 'automation')) {
             merged.automation = require('./lib/harness/settings').validate(partial.automation, current.automation);
+        }
+        if (Object.prototype.hasOwnProperty.call(partial, 'roaming')) {
+            merged.roaming = require('./lib/roaming/behaviour').sanitiseRoamingSetting({ ...(current.roaming || {}), ...(partial.roaming || {}) });
         }
         if (Object.prototype.hasOwnProperty.call(partial, 'stockMonitor')) {
             merged.stockMonitor = require('./lib/stocks/config').validateMonitor(current.stockMonitor, partial.stockMonitor);
@@ -157,13 +221,13 @@ function createSettingsStore({ settingsPath = SETTINGS_PATH, characters = charac
             if (partial.llm.providers) {
                 const mergedProviders = { ...(current.llm?.providers || {}) };
                 for (const key of Object.keys(partial.llm.providers)) {
-                    const patch = partial.llm.providers[key];
+                    const patch = keepSecret(partial.llm.providers[key], current.llm?.providers?.[key]);
                     if (Object.prototype.hasOwnProperty.call(patch, 'openRouter')) {
                         patch.openRouter = require('./lib/openRouterTuning').validateTuning(patch.openRouter);
                     }
                     mergedProviders[key] = {
                         ...(current.llm?.providers?.[key] || {}),
-                        ...partial.llm.providers[key],
+                        ...patch,
                     };
                 }
                 merged.llm.providers = mergedProviders;
@@ -176,7 +240,8 @@ function createSettingsStore({ settingsPath = SETTINGS_PATH, characters = charac
         // panel's fields send other keys separately; a shallow top-level
         // spread would let either one silently wipe out the other's fields.
         if (partial.cameraGatekeeper) {
-            merged.cameraGatekeeper = { ...(current.cameraGatekeeper || {}), ...partial.cameraGatekeeper };
+            merged.cameraGatekeeper = { ...(current.cameraGatekeeper || {}),
+                ...keepSecret(partial.cameraGatekeeper, current.cameraGatekeeper) };
         }
         if (partial.pocketTts) {
             merged.pocketTts = { ...(current.pocketTts || {}), ...partial.pocketTts };
@@ -187,23 +252,24 @@ function createSettingsStore({ settingsPath = SETTINGS_PATH, characters = charac
         // for loose VRMs, while other Pocket settings remain shared.
         const selected = merged.currentCharacter;
         const character = selected && readCharacter(selected);
+        let profileVoice;
         if (character && !character.legacy) {
-            const has = (object, key) => Object.prototype.hasOwnProperty.call(object || {}, key);
-            if (has(partial, 'ttsBackend') || has(partial, 'voice') || has(partial.pocketTts, 'voice')) {
-                updateCharacter(character.id, { voice: {
-                    backend: has(partial, 'ttsBackend') ? partial.ttsBackend : character.voice.backend,
-                    kokoro: has(partial, 'voice') ? partial.voice : character.voice.kokoro,
-                    pocket: has(partial.pocketTts, 'voice')
-                        ? voiceFromSettings({ pocketTts: { voice: partial.pocketTts.voice } }).pocket
-                        : character.voice.pocket,
-                } });
-            }
-            merged.ttsBackend = current.ttsBackend;
-            merged.voice = current.voice;
+            if (Object.hasOwn(partial.pocketTts || {}, 'voice')) profileVoice = voiceFromSettings(partial);
             merged.pocketTts = { ...merged.pocketTts, voice: current.pocketTts?.voice || '' };
         }
 
-        fs.writeFileSync(settingsPath, JSON.stringify(merged, null, 2));
+        // Settings and character manifests are separate files. Each publish is
+        // atomic. If the settings write fails, restore the former profile voice.
+        if (profileVoice) updateCharacter(character.id, { voice: profileVoice });
+        try {
+            if (JSON.stringify(current) !== JSON.stringify(merged)) writeJsonAtomic(settingsPath, merged);
+        } catch (error) {
+            if (profileVoice) {
+                try { updateCharacter(character.id, { voice: character.voice }); }
+                catch (restoreError) { throw new AggregateError([error, restoreError], 'Settings could not be saved and the previous profile voice could not be restored.'); }
+            }
+            throw error;
+        }
         return getSettings();
     }
 
@@ -228,4 +294,4 @@ function createSettingsStore({ settingsPath = SETTINGS_PATH, characters = charac
     return { getSettings, updateSettings, removeCharacter };
 }
 
-module.exports = { ...createSettingsStore(), createSettingsStore };
+module.exports = { ...createSettingsStore(), createSettingsStore, publicSettings };

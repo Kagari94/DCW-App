@@ -11,12 +11,15 @@ const DISABLED = [
     'tool-goal', 'tool-todo', 'tool-workflow', 'plan-mode', 'llm-deepseek', 'llm-deepseek-account',
 ];
 
-function profile({ workspace, bridgeUrl, chat = false, contextWindow = 32768 }) {
+function profile({ workspace, bridgeUrl, chat = false, contextWindow = 32768, additionalWritableRoots = [], fullAccess = false }) {
     const pwshPath = resolvePowerShell();
     return [
         ...DISABLED.map(id => ({ id, disabled: true })),
-        { id: 'sandbox-policy', config: { mode: 'workspace-write', workspaceRoot: workspace } },
+        { id: 'sandbox-policy', config: { mode: fullAccess ? 'danger-full-access' : 'workspace-write', workspaceRoot: workspace,
+            ...(additionalWritableRoots.length ? { additionalWritableRoots } : {}) } },
         ...(pwshPath ? [{ id: 'pwsh-sandbox', config: { pwshPath } }] : []),
+        { id: process.platform === 'win32' ? 'tool-pwsh' : 'tool-bash',
+            config: { enableRunInBackground: false, promoteOnTimeout: false } },
         { id: 'approval', config: { policy: 'ask' } },
         // The gateway injects app history which Harness cannot measure/compact.
         { id: 'compaction-basic', config: { auto: !chat } },
@@ -37,19 +40,22 @@ function profile({ workspace, bridgeUrl, chat = false, contextWindow = 32768 }) 
             'You are the companion automation prototype. Complete only the user\'s task. ' +
             'Use pwsh (Windows) or bash to work in the provided workspace. Every command requires approval. ' +
             'Never request sandbox escalation, inspect credentials, or access unrelated personal files. ' +
-            'Only workspace writes are enabled. You can also call companion_list_outfits. ' +
+            (fullAccess ? 'Console commands use the current Windows account\'s file access. ' :
+                'Writes are confined to the workspace and explicitly configured additional writable directories. ') +
+            'You can also call companion_list_outfits. ' +
             'Report actual tool results and failures; do not claim unperformed work.' } },
         { insert: [{ id: 'companion-prototype',
             name: path.join(__dirname, 'plugin.mjs').replaceAll('\\', '/') }] },
     ];
 }
 
-function childEnvironment({ home, bridgeUrl, bridgeKey, chat = false, schemas }) {
+function childEnvironment({ home, bridgeUrl, bridgeKey, chat = false, schemas, runtimeRoot, consoleStatusFile, grantsDirectory, fullAccess = false }) {
+    require('../diagnostic-logs.cjs').registerSecret(bridgeKey);
     const env = {};
     // The model provider key and personal backend auth never enter the runtime environment.
     for (const name of ['PATH', 'Path', 'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT',
         'TEMP', 'TMP', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'HOMEDRIVE', 'HOMEPATH',
-        'ProgramFiles', 'ProgramW6432', 'ProgramFiles(x86)']) {
+        'ProgramFiles', 'ProgramW6432', 'ProgramFiles(x86)', 'COMPANION_LOG_ROOT']) {
         if (process.env[name] !== undefined) env[name] = process.env[name];
     }
     // Windows environment names are case-insensitive; the pinned shell resolver
@@ -57,9 +63,13 @@ function childEnvironment({ home, bridgeUrl, bridgeKey, chat = false, schemas })
     if (!env.PATH && env.Path) env.PATH = env.Path;
     delete env.Path;
     return { ...env, DSH_HOME: home, DSH_TELEMETRY_DISABLED: '1',
-        DSH_PERMISSION_MODE: 'workspace-write', COMPANION_HARNESS_BRIDGE: bridgeUrl,
+        DSH_PERMISSION_MODE: fullAccess ? 'danger-full-access' : 'workspace-write',
+        COMPANION_HARNESS_BRIDGE: bridgeUrl,
         COMPANION_HARNESS_KEY: bridgeKey, COMPANION_HARNESS_MODE: chat ? 'chat' : 'task',
-        ...(schemas ? { COMPANION_HARNESS_SCHEMAS: schemas } : {}), NO_COLOR: '1' };
+        ...(schemas ? { COMPANION_HARNESS_SCHEMAS: schemas } : {}),
+        ...(consoleStatusFile ? { COMPANION_HARNESS_CONSOLE_STATUS: consoleStatusFile } : {}),
+        ...(grantsDirectory ? { COMPANION_HARNESS_GRANTS_DIRECTORY: grantsDirectory } : {}),
+        ...(runtimeRoot ? { COMPANION_HARNESS_RUNTIME: runtimeRoot } : {}), NO_COLOR: '1' };
 }
 
 module.exports = { profile, childEnvironment };

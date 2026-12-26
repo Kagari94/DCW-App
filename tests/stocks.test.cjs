@@ -9,7 +9,7 @@ const { createYahooProvider, normalizeQuote } = require('../server/lib/stocks/ya
 const { validateMonitor, inQuietHours } = require('../server/lib/stocks/config');
 const { evaluateQuote, expectedSession } = require('../server/lib/stocks/rules');
 const { createSettingsStore } = require('../server/settings');
-const { createHeartbeatRegistry } = require('../server/lib/heartbeat/registry');
+const { createHeartbeatRegistry } = require('../server/lib/heartbeat/scheduler');
 const foreground = require('../server/lib/memory/foreground');
 
 function fixture(t, overrides = {}) {
@@ -26,6 +26,7 @@ function fixture(t, overrides = {}) {
         fundamentals: async symbol => ({ symbol, reportingDate: '2026-06-30' }), ...overrides.provider };
     const service = createStockService({ store, provider, now: () => time, getSettings: () => settings, broadcast: event => events.push(event),
         readCharacter: () => ({ name: 'Hsin', personality: 'Curious.' }), webHandlers: { web_search: async () => ({ results: [] }) },
+        readArticles: async articles => articles.map(article => ({ ...article, content: '', readStatus: 'headline_only', readReason: 'Fixture without a page.' })),
         callModel: async () => { modelCalls++;return '{"notify":true,"explanation":"The price moved. No confirmed cause is available."}'; }, ...overrides.service });
     return { store, service, events, provider, raw, advance: ms => { time += ms; }, price: value => { price = value; },
         articles: value => { articles = value; }, now: () => time, config: partial => { settings = { ...settings, stockMonitor: validateMonitor(settings.stockMonitor, partial) };service.changed(); },
@@ -103,6 +104,21 @@ test('foreground inference cancels stock analysis, shares the background lease a
     const finish = foreground.beginForeground();await work;assert.equal(f.store.alerts({ includeHidden: true })[0].attempts, 0);
     assert.equal(f.store.alerts()[0].status, 'pending');finish();releaseModel();
     const lease = foreground.tryBeginBackground();assert.ok(lease);lease.release();
+});
+
+test('report receives fetched article body and keeps an unread URL separate from supporting evidence', async t => {
+    let submitted;
+    const {createArticleReader}=require('../server/lib/stocks/articles');
+    const body='The report disclosed revised revenue guidance and described its operating assumptions in detail. '.repeat(10);
+    const f=fixture(t,{service:{readArticles:createArticleReader({fetchPage:async url=>({data:url.endsWith('empty')?'<title>Headline</title>':'<article>'+body+'</article>',headers:{'content-type':'text/html'},finalUrl:url})}),
+        callModel:async messages=>{submitted=JSON.parse(messages[1].content);return '{"notify":true,"explanation":"The retrieved report discusses revised guidance; the other link had no article text."}';}}});
+    await f.service.add({symbol:'AAPL'});f.config({enabled:true});f.advance(31*60000);
+    f.articles([{title:'Company guidance',url:'https://example.com/read',publishedAt:new Date(f.now()-1000).toISOString()},
+        {title:'Headline without article',url:'https://example.com/empty',publishedAt:new Date(f.now()-1000).toISOString()}]);
+    await f.service.collect();await f.service.analyse();
+    assert.ok(submitted.articles[0].content.includes('revenue guidance'));assert.equal(submitted.articles[1].readStatus,'headline_only');
+    const alert=f.service.snapshot().alerts[0];assert.match(alert.explanation,/headline references only/);assert.equal(alert.sources[0].content,undefined);
+    assert.ok(alert.sources[0].excerpt.length<=500);assert.equal(alert.sources[1].excerpt,'');
 });
 
 test('related price rules share one explanation; late-published and routine news are handled without noisy alerts', async t => {

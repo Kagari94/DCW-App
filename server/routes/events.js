@@ -46,7 +46,11 @@ function broadcast(event) {
     const line = JSON.stringify(event) + '\n';
     for (const res of clients) {
         try {
-            res.write(line);
+            // Clients reconnect on close. Bound unsent copies for stalled sockets.
+            if (res.writableLength + Buffer.byteLength(line) > 256 * 1024) {
+                clients.delete(res);
+                res.destroy();
+            } else res.write(line);
         } catch {
             clients.delete(res);
         }

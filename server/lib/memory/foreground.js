@@ -16,4 +16,6 @@ function tryBeginBackground() {
         cancel: () => lease.controller.abort(new DOMException('Background work cancelled.', 'AbortError')),
         release: () => { if (background === lease) background = null; } };
 }
-module.exports = { beginForeground, isForegroundBusy, tryBeginBackground };
+function cancelBackground() { background?.controller.abort(new DOMException('Server stopping.', 'AbortError')); }
+function isBackgroundBusy() { return background !== null; }
+module.exports = { beginForeground, isForegroundBusy, tryBeginBackground, cancelBackground, isBackgroundBusy };

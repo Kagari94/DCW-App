@@ -42,3 +42,7 @@ LICENSE
 /plans/
 /dev-tools/
 __pycache__/
+
+# Prebuilt admin install helper; build it from the Unreal project
+# (Tools/Companion/Build-InstallHelper.ps1) rather than committing the binary.
+server/bin/

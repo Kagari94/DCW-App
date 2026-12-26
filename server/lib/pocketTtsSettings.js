@@ -8,7 +8,7 @@ async function savePocketSettings(patch, { getSettings, updateSettings, service 
     precision({ pocketTts: patch.pocketTts });
     return withPocketTtsLock(async () => {
         const before = getSettings();
-        const target = { ...before, ttsBackend: 'pocket-tts',
+        const target = { ...before,
             pocketTts: { ...before.pocketTts, ...patch.pocketTts } };
         if (precision(before) === precision(target) && before.pocketTts?.baseUrl === target.pocketTts.baseUrl)
             return updateSettings(patch);
@@ -18,7 +18,7 @@ async function savePocketSettings(patch, { getSettings, updateSettings, service 
             if (state.status !== 'ready') throw new Error(state.message || 'Pocket TTS could not load the selected precision.');
             return updateSettings(patch);
         } catch (error) {
-            const restored = await service.configure({ ...before, ttsBackend: 'pocket-tts' });
+            const restored = await service.configure(before);
             if (restored.status !== 'ready') error.message += ' The previous voice model could not be restored; check the voice service.';
             throw error;
         }

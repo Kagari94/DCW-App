@@ -1,77 +1,73 @@
-// ============================================
-// server/lib/speechToText.js — local Whisper transcription via transformers.js
-// ============================================
-
-// @huggingface/transformers is ESM-only, same situation as kokoro-js in
-// voice.js — loaded via dynamic import() inside this CJS file, which works
-// fine, and cached in module scope so it isn't re-imported per request.
-let pipelineFn = null;
-
-// Keyed by model name, NOT a single slot — wake-word mode deliberately
-// switches between a cheap polling model and the main command model on
-// every cycle (see useVoiceInput.js), so caching only "the last one used"
-// would mean reloading both models' weights back and forth every ~4s,
-// which would be worse than not having this optimization at all.
+const DEFAULT_WHISPER_MODEL = 'Xenova/whisper-base.en';
+const DEFAULT_WAKE_MODEL = 'Xenova/whisper-tiny.en';
 const transcriberCache = new Map();
 
-async function getPipelineFn() {
-    if (!pipelineFn) {
-        ({ pipeline: pipelineFn } = await import('@huggingface/transformers'));
+function inputError(message) {
+    return Object.assign(new Error(message), { status: 400 });
+}
+
+function whisperModel(settings, override) {
+    const command = settings?.whisperModel || DEFAULT_WHISPER_MODEL;
+    const wake = settings?.wakeWordPollModel || DEFAULT_WAKE_MODEL;
+    if (override && override !== command && override !== wake) {
+        throw inputError('Select the transcription model in Voice input settings before using it.');
     }
-    return pipelineFn;
+    return override || command;
 }
 
-async function loadTranscriber(modelName) {
-    if (transcriberCache.has(modelName)) return transcriberCache.get(modelName);
-
-    const pipeline = await getPipelineFn();
-    console.log(`🎙️  Loading Whisper model: ${modelName} (first use downloads + caches it, like Kokoro does)`);
-    const transcriber = await pipeline('automatic-speech-recognition', modelName);
-    transcriberCache.set(modelName, transcriber);
-    console.log(`🎙️  Whisper model ready: ${modelName}`);
-
-    return transcriber;
+// Reuse the pending load as well as the initialized model. The app can
+// alternate between the command and wake-word models without loading twice.
+function loadTranscriber(modelName) {
+    const existing = transcriberCache.get(modelName);
+    transcriberCache.delete(modelName);
+    const pending = existing || import('@huggingface/transformers')
+        .then(({ pipeline }) => pipeline('automatic-speech-recognition', modelName))
+        .catch(error => {
+            if (transcriberCache.get(modelName) === pending) transcriberCache.delete(modelName);
+            throw error;
+        });
+    transcriberCache.set(modelName, pending);
+    if (transcriberCache.size > 4) transcriberCache.delete(transcriberCache.keys().next().value);
+    return pending;
 }
 
-// Parses a 16-bit PCM mono WAV buffer back into a Float32Array of samples.
-// This is the exact inverse of voice.js's floatToWav() — the client encodes
-// its resampled mic audio into the same WAV shape that function produces,
-// so both directions of this app speak one shared format instead of needing
-// a separate audio-decoding dependency (ffmpeg/wavefile) just for input.
+// Capture sends complete 16 kHz mono PCM. Check chunk bounds before allocating
+// samples or loading Whisper. Buffered uploads have a known actual length.
 function wavToFloat32(buffer) {
-    if (buffer.toString('ascii', 0, 4) !== 'RIFF' || buffer.toString('ascii', 8, 12) !== 'WAVE') {
-        throw new Error('Not a valid WAV buffer.');
+    const invalid = () => inputError('Expected a complete 16-bit, 16 kHz mono PCM WAV.');
+    if (buffer.length < 12 || buffer.toString('ascii', 0, 4) !== 'RIFF' || buffer.toString('ascii', 8, 12) !== 'WAVE')
+        throw invalid();
+    const end = buffer.readUInt32LE(4) + 8;
+    if (end !== buffer.length) throw invalid();
+    let formatValid = false;
+    for (let offset = 12; offset + 8 <= end;) {
+        const tag = buffer.toString('ascii', offset, offset + 4);
+        const size = buffer.readUInt32LE(offset + 4);
+        const start = offset + 8;
+        offset = start + size + size % 2;
+        if (offset > end) throw invalid();
+        if (tag === 'fmt ') {
+            formatValid = size >= 16 && buffer.readUInt16LE(start) === 1 && buffer.readUInt16LE(start + 2) === 1 &&
+                buffer.readUInt32LE(start + 4) === 16000 && buffer.readUInt16LE(start + 12) === 2 &&
+                buffer.readUInt16LE(start + 14) === 16;
+        } else if (tag === 'data') {
+            if (!formatValid || !size || size % 2) throw invalid();
+            const samples = new Float32Array(size / 2);
+            for (let i = 0; i < samples.length; i++) {
+                const sample = buffer.readInt16LE(start + i * 2);
+                samples[i] = sample / (sample < 0 ? 0x8000 : 0x7fff);
+            }
+            return samples;
+        }
     }
-    const bitsPerSample = buffer.readUInt16LE(34);
-    if (bitsPerSample !== 16) {
-        throw new Error(`Expected 16-bit PCM WAV, got ${bitsPerSample}-bit.`);
-    }
-    const numChannels = buffer.readUInt16LE(22);
-    if (numChannels !== 1) {
-        throw new Error(`Expected mono WAV, got ${numChannels} channels.`);
-    }
-
-    const dataLength = buffer.readUInt32LE(40);
-    const sampleCount = dataLength / 2;
-    const floatData = new Float32Array(sampleCount);
-
-    for (let i = 0; i < sampleCount; i++) {
-        const sample = buffer.readInt16LE(44 + i * 2);
-        floatData[i] = sample / (sample < 0 ? 0x8000 : 0x7fff);
-    }
-
-    return floatData;
+    throw invalid();
 }
 
-// `wavBuffer` must already be 16kHz mono — Whisper expects 16kHz audio, and
-// transformers.js does not resample a raw sample array for you (resampling
-// happens client-side, in utils/audioCapture.js, using the browser's own
-// Web Audio API rather than a server-side codec library).
 async function transcribe(wavBuffer, modelName) {
-    const transcriber = await loadTranscriber(modelName);
     const audioData = wavToFloat32(wavBuffer);
+    const transcriber = await loadTranscriber(modelName);
     const output = await transcriber(audioData, { sampling_rate: 16000 });
-    return (output.text || '').trim();
+    return output.text.trim();
 }
 
-module.exports = { transcribe };
+module.exports = { transcribe, whisperModel, wavToFloat32 };

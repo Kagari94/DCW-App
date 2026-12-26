@@ -7,9 +7,10 @@ const { createWorkspaceTools } = require('./files');
 const { safeDirectory, getHarnessService } = require('./service');
 const { validators } = require('./schema');
 const { mainRequestStart } = require('./context');
-const { createReliability, shellOutcome } = require('../agent/reliability');
+const { createReliability, shellOutcome, currentTurnStart } = require('../agent/reliability');
 const consoleHost = require('./consoleEnvironment');
 const { prepareWorkspace } = require('./workspace');
+const folderTools = require('./folderTools');
 
 function createChatRunner({ service = getHarnessService(),
     root = path.resolve(__dirname, '../../data/harness-prototype'),
@@ -22,16 +23,28 @@ function createChatRunner({ service = getHarnessService(),
         validateConversationId(config.conversationId);
         if (config.signal?.aborted) throw Object.assign(new Error('Task stopped.'), { name: 'AbortError' });
         const workspace = prepareWorkspace(root, config.conversationId, safeDirectory);
+        let additionalWritableRoots = [];
+        let consoleState = null;
+        let fullAccess = service.consoleAccess?.().mode === 'full';
         const files = createWorkspaceTools({ workspace, conversationId: config.conversationId, generatedRoot });
-        const baseDefinitions = [...new Map([...getDefinitions(), ...files.definitions, consoleHost.definition]
+        const folderService = !fullAccess && config.folderPreparationProtocol === 1 && config.installationLocal === true ? require('./folderPreparation').getFolderPreparationService() : null;
+        const baseDefinitions = [...new Map([...getDefinitions(config), ...files.definitions, consoleHost.definition, ...(folderService ? folderTools.definitions : [])]
             .map(definition => [definition.function.name, definition])).values()];
         const agent = createReliability(messages, baseDefinitions);
         const definitions = agent.catalog.definitions;
         const validateArgs = validators(definitions);
-        const handlers = { ...getHandlers(), ...files.handlers,
-            get_console_environment: () => consoleHost.consoleEnvironment(workspace) };
+        const handlers = { ...getHandlers(), ...files.handlers, ...(folderService ? folderTools.handlers(folderService) : {}),
+            get_console_environment: async args => ({ ...await consoleHost.diagnoseConsoleEnvironment(workspace, additionalWritableRoots, consoleState, args),
+                ...(folderService ? { folderPreparations: folderService.snapshot(), preparationTool: 'propose_folder_preparation requires a separate direct native review; console approval is insufficient.' } : {}) }) };
         const uiEvents = [], calls = new Map(), operations = new Map(), results = new Set(), images = new Map(), inFlight = new Set();
-        const options = { config, definitions, signal: config.signal, onDelta, onEvent: config.onEvent };
+        let emitted = false, answerFailure = null, repairing = false;
+        const options = { config, definitions, signal: config.signal, onDelta: text => { emitted ||= !!text;onDelta?.(text); }, onEvent: config.onEvent,
+            onSandboxPolicy: policy => {
+                additionalWritableRoots = policy.additionalWritableRoots;
+                consoleState = policy.consoleState || null;
+                fullAccess = policy.consoleAccess === 'full';
+            },
+            onAnswerFailure: error => { answerFailure = error; } };
         options.beforeSettle = () => Promise.allSettled([...inFlight]);
         let finalMessage = null, paused = null;
         const callResult = (id, result) => {
@@ -56,7 +69,7 @@ function createChatRunner({ service = getHarnessService(),
                 } catch (error) { result = agent.observe(name, args, { error: error.message }); }
                 if (result?.ui) uiEvents.push(result.ui);
                 if (result?.__needScreenFrame) {
-                    paused = { needsScreenFrame: { toolCallId: callId }, uiEvents };
+                    paused = { needsScreenFrame: { toolCallId: callId, ...(result.screenRequest ? { request: result.screenRequest } : {}) }, uiEvents };
                     options.pauseRuntime?.(paused);
                     return { pending_screen_capture: true };
                 }
@@ -64,7 +77,7 @@ function createChatRunner({ service = getHarnessService(),
                     const image = result.__viewImage;
                     const injection = { role: 'user', content: `[Viewing image: ${image.filename}]`,
                         attachments: [{ path: image.absolutePath, filename: image.filename,
-                            storedFilename: image.filename, size: image.size }] };
+                            storedFilename: image.storedFilename, size: image.size }] };
                     result = { ok: true, note: `Image ${image.filename} loaded; see the following image.` };
                     callResult(callId, result);
                     messages.push(injection);
@@ -82,7 +95,10 @@ function createChatRunner({ service = getHarnessService(),
             await executeTool({ name: call.function.name, args: JSON.parse(call.function.arguments || '{}'), callId: call.id });
             if (paused) return paused;
         }
-        const prefix = await prepareMessages(messages, config);
+        let prefix = await prepareMessages(messages, config);
+        const protectedStart=Math.min(config.activeRequestStart ?? Infinity,currentTurnStart(prefix));
+        const steering=[];
+        const anchor=item=>item.role==='tool'?'tool:'+item.tool_call_id:item.role==='assistant'&&item.tool_calls?.length?'assistant:'+item.tool_calls.map(call=>call.id).join(','):null;
         options.callTool = executeTool;
         options.prepareRequest = async body => {
             agent.assertProgress();
@@ -93,24 +109,39 @@ function createChatRunner({ service = getHarnessService(),
             const marker = mainRequestStart(body.messages);
             const runtimeInstructions = body.messages.slice(0, marker).filter(item => item.role === 'system')
                 .map(item => typeof item.content === 'string' ? item.content : JSON.stringify(item.content)).join('\n');
+            const runtimeSuffix=body.messages.slice(marker+1);
+            const corrections=config.consumeQueuedMessages?.()||[];
+            if(corrections.length)steering.push({after:anchor(runtimeSuffix.findLast(item=>anchor(item))||{}),messages:corrections.map(({queuedMessageId,...message})=>message)});
             const suffix = [];
-            for (const item of body.messages.slice(marker + 1)) {
+            const inserted=new Set();
+            const insert=tag=>{for(let i=0;i<steering.length;i++)if(!inserted.has(i)&&steering[i].after===tag){suffix.push(...steering[i].messages);inserted.add(i);}};
+            insert(null);
+            for (const item of runtimeSuffix) {
                 // Use the parent's recorded evidence, including nonzero shell
                 // exits which ACP can otherwise label as completed.
                 const recorded = item.role === 'tool' && messages.findLast(message =>
                     message.role === 'tool' && message.tool_call_id === item.tool_call_id);
                 suffix.push(recorded || item);
                 if (item.role === 'tool' && images.has(item.tool_call_id)) {
-                    suffix.push(...await buildExpandedMessages([images.get(item.tool_call_id)]));
+                    suffix.push(...await buildExpandedMessages([images.get(item.tool_call_id)], config.conversationId));
                 }
+                if(anchor(item))insert(anchor(item));
             }
-            return { ...body, companionProtectedStart: prefix.findLastIndex(item => item.role === 'user'),
+            // Parent-only steering is absent from ACP's carrier history. Reinsert
+            // it at stable completed-tool anchors on every actual model request.
+            // A changed runtime snapshot cannot shift it into a tool-call batch.
+            for(let i=0;i<steering.length;i++)if(!inserted.has(i))suffix.push(...steering[i].messages);
+            return { ...body, companionProtectedStart: protectedStart,
                 companionRetainContext: true, companionWorkingContext: agent.workingContext(),
                 tools: [...(body.tools || []).filter(tool => ['pwsh', 'bash'].includes(tool.function.name)), ...agent.catalog.visible()],
                 messages: [{ ...prefix[0], content: prefix[0].content +
-                '\n\nExecution instructions:\n' + runtimeInstructions + agent.instructions +
+                '\n\nExecution instructions:\n' + runtimeInstructions + agent.instructions + (repairing ? require('../publicAnswer').repair : '') +
                 '\nCurrent conversation workspace: ' + JSON.stringify(workspace) +
-                '. Resolve paths on this PC; do not reuse another PC’s absolute paths. Console writes are confined to this workspace. ' +
+                '. Resolve paths on this PC. ' +
+                (fullAccess ? 'Console Full access uses the backend Windows account. Change only files requested by the user. ' :
+                    'Console writes are confined to this workspace' +
+                    (additionalWritableRoots.length ? ' and these explicitly configured folders: ' + JSON.stringify(additionalWritableRoots) : '') + '. ') +
+                (consoleState ? 'Current console provision status: ' + JSON.stringify(consoleState) + '. Only effectiveAdditionalWritableRoots are currently provisioned; recovering/blocked means no command ran. Do not retry an unavailable root unchanged. ' : '') +
                 'On Windows invoke npm.cmd/npx.cmd rather than their PowerShell script shims; do not change the machine execution policy.' }, ...prefix.slice(1), ...suffix] };
         };
         options.onAssistant = message => {
@@ -136,7 +167,19 @@ function createChatRunner({ service = getHarnessService(),
             callResult(update.toolCallId, result);
         };
         try {
-            const result = await service.runChat(options);
+            let result;
+            try { result = await service.runChat(options);if (answerFailure) throw answerFailure; }
+            catch (error) {
+                if (!answerFailure || emitted || config.signal?.aborted) throw answerFailure || error;
+                // One fresh generation may repair an invalid answer, but uses
+                // the canonical completed tool history so actions are not replayed.
+                await Promise.allSettled([...inFlight]);
+                repairing = true;answerFailure = null;finalMessage = null;
+                prefix = await prepareMessages(messages, config);
+                steering.length=0;
+                try { result = await service.runChat(options); } catch (error) { throw answerFailure || error; }
+                if (answerFailure) throw answerFailure;
+            }
             if (result.needsScreenFrame) return { ...result, uiEvents };
             if (!finalMessage?.content) throw new Error('The model ended without a reply.');
             return { message: finalMessage, uiEvents, generatedFiles: files.generatedFiles() };

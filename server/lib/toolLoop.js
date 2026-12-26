@@ -55,7 +55,7 @@ async function runToolLoop(messages, config, onContentDelta, { callModel, toolHa
                     attachments: [{
                         path: img.absolutePath,
                         filename: img.filename,
-                        storedFilename: img.filename,
+                        storedFilename: img.storedFilename,
                         size: img.size,
                     }],
                 });
@@ -63,7 +63,7 @@ async function runToolLoop(messages, config, onContentDelta, { callModel, toolHa
             }
 
             if (result && result.__needScreenFrame) {
-                return { needsScreenFrame: { toolCallId: call.id }, uiEvents };
+                return { needsScreenFrame: { toolCallId: call.id, ...(result.screenRequest ? { request: result.screenRequest } : {}) }, uiEvents };
             }
 
             messages.push({

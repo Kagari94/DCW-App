@@ -11,14 +11,23 @@ const { CHAT_PROMPT, resolveContextWindow } = require('./context');
 const { taskErrorMessage } = require('./providerError');
 const { shellOutcome } = require('../agent/reliability');
 const { workspaceLocation, prepareWorkspace } = require('./workspace');
+const { FILE: WRITABLE_ROOTS_FILE, loadWritableRoots } = require('./writableRoots');
+const { getLogs } = require('../diagnostic-logs.cjs');
+const { readConsoleState } = require('./consoleState');
+const { runtimeLocation } = require('./runtimeLocation');
+const { DEFAULT_ROOT } = require('./workspace');
+const { readConsoleAccess, policyFile, contains } = require('./consoleAccess');
 
-const VERSION = '0.2.1-rc.2';
+const VERSION = '0.2.2-rc.1';
 const RUNTIME = path.resolve(__dirname, '../../harness-runtime');
-const BIN = path.join(RUNTIME, 'node_modules/@deepseek-ai/dsh/lib/bin.js');
 const ACTIVE = new Set(['starting', 'running', 'approval', 'cancelling']);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 function bad(message, status = 400) { throw Object.assign(new Error(message), { status }); }
+function nodeCompatible(version = process.versions.node) {
+    const [major, minor] = String(version).replace(/^v/, '').split('.').map(Number);
+    return major > 24 || (major === 24 && minor >= 9);
+}
 
 function safeDirectory(root) {
     const target = path.resolve(root);
@@ -34,38 +43,43 @@ function safeDirectory(root) {
 
 function createHarnessService({
     root = path.resolve(__dirname, '../../data/harness-prototype'),
+    runtimeRoot = RUNTIME,
     getSettings = require('../../settings').getSettings,
     outfits = require('../../tools/handlers/outfits').handlers.list_outfits,
     spawnRuntime = (env, workspace, patch) => spawn(process.execPath,
-        [BIN, '--profile', 'acp', '--patch', patch], {
+        [path.join(runtimeRoot, 'node_modules/@deepseek-ai/dsh/lib/bin.js'), '--profile', 'acp', '--patch', patch], {
             cwd: workspace, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
         }),
     runtimeAvailable = () => {
         try {
-            const installed = JSON.parse(fs.readFileSync(path.join(RUNTIME,
+            const installed = JSON.parse(fs.readFileSync(path.join(runtimeRoot,
                 'node_modules/@deepseek-ai/dsh/package.json'), 'utf8'));
-            return installed.version === VERSION && fs.existsSync(BIN);
+            return installed.version === VERSION && fs.existsSync(path.join(runtimeRoot,
+                'node_modules/@deepseek-ai/dsh/lib/bin.js'));
         } catch { return false; }
     },
     gatewayFactory = createGateway,
     idleRuntimeMs,
+    accessFile = path.resolve(root) === DEFAULT_ROOT ? policyFile : null,
+    cancelGraceMs = 8000,
+    folderService = path.resolve(root) === DEFAULT_ROOT ? require('./folderPreparation').getFolderPreparationService() : null,
 } = {}) {
     let task = null;
     let transport = null;
     let poisoned = false;
     let warmRuntime, warmTimer, warmClosing;
     const pending = new Map();
-    // Grants are confined to the console capability + conversation workspace and
-    // ACP sandbox policy stays on. They cover this process; the automation setting
-    // consoleCommands='allow' makes the same grant without a prompt, which is what
-    // survives a restart and a new machine.
+    // Never carry a console allowance from one access mode or root set to another.
     const permissions = new Map();
+    const consoleAccess = () => readConsoleAccess(accessFile);
+    let previousPolicy;
     const warmDuration = () => idleRuntimeMs ?? (() => {
         const minutes = require('./settings').validate(getSettings().automation).keepWarmMinutes;
         return minutes < 0 ? -1 : minutes * 60000;
     })();
     const busy = () => task && (!task.settled || ACTIVE.has(task.status));
     const event = (kind, text) => {
+        if (['console', 'error', 'approval'].includes(kind)) getLogs().event('Harness', kind + ': ' + String(text).slice(0, 4000), task.id);
         task.updatedAt = new Date().toISOString();
         task.events.push({ kind, text: String(text).slice(0, 12000), at: task.updatedAt });
         task.events = task.events.slice(-60);
@@ -75,8 +89,16 @@ function createHarnessService({
 
     function snapshot() {
         return { installed: runtimeAvailable(), version: VERSION, busy: !!busy(), engineWarm: !!warmRuntime,
+            consoleAccess: consoleAccess(), consoleAccessEditable: !!accessFile,
+            activeConsoleAccess: busy() ? task.access.mode : null,
+            minimumNodeVersion: '24.9.0', nodeCompatible: nodeCompatible(),
+            nodeVersion: process.versions.node, nodeExecutable: process.execPath, backendPid: process.pid,
+            logRoot: getLogs().root,
             permissions: [...permissions.values()].map(({ key, ...value }) => value),
             workspace: task?.workspace || workspaceLocation(root).directory,
+            additionalWritableRoots: task?.additionalWritableRoots || [],
+            consolePolicy: task?.consoleState || null,
+            writableRootsFile: path.join(root, WRITABLE_ROOTS_FILE),
             configuration: require('./settings').validate(getSettings().automation),
             task: task ? { id: task.id, status: task.status, prompt: task.prompt,
                 startedAt: task.startedAt, updatedAt: task.updatedAt, deadline: task.deadline,
@@ -87,10 +109,35 @@ function createHarnessService({
 
     async function closeRuntime(host) {
         try { if (host.transport) await host.transport.close(); }
-        finally { await host.bridge.close(); }
+        finally {
+            try { if (task?.host === host) refreshConsoleState(host); }
+            finally {
+                await host.bridge.close();
+                if (host.consoleStatusFile) try { fs.unlinkSync(host.consoleStatusFile); } catch (error) { if (error.code !== 'ENOENT') getLogs().event('Harness', 'Console status cleanup: ' + error.message); }
+            }
+        }
     }
 
-    async function takeRuntime(fingerprint) {
+    // The child writes an atomic, bounded status snapshot before a failed shell
+    // result. Refresh before model requests so narrowed roots reach chat/UI too.
+    function refreshConsoleState(host = task?.host) {
+        if (!host?.consoleStatusFile || !task) return;
+        const value = readConsoleState(host.consoleStatusFile, host.transport?.child.pid, task.workspace, task.additionalWritableRoots);
+        if (!value || JSON.stringify(value) === JSON.stringify(task.consoleState)) return;
+        const previous = task.consoleState;
+        task.consoleState = value;
+        if (value.state !== 'closed' && value.unavailableWritableRoots.length)
+            void folderService?.offerFailures?.(value.unavailableWritableRoots).catch(error => getLogs().event('Harness', 'Folder setup offer: ' + error.message));
+        task.options?.onSandboxPolicy?.({ workspace: task.workspace, additionalWritableRoots: task.additionalWritableRoots, consoleAccess: task.access.mode, consoleState: value });
+        if (value.unavailableWritableRoots.length && JSON.stringify(previous?.effectiveAdditionalWritableRoots) !== JSON.stringify(value.effectiveAdditionalWritableRoots)) permissions.clear();
+        if (value.unavailableWritableRoots.length && value.state !== 'closed' &&
+            JSON.stringify(previous?.unavailableWritableRoots) !== JSON.stringify(value.unavailableWritableRoots))
+            event('console', 'Extra writable folder unavailable: ' + value.unavailableWritableRoots.map(item => item.reason).join('; ').slice(0, 3500));
+        const oldWarnings = new Set(previous?.cleanupWarnings || []);
+        for (const warning of value.cleanupWarnings || []) if (!oldWarnings.has(warning)) event('console', 'ACL cleanup warning: ' + warning);
+    }
+
+    async function takeRuntime(fingerprint, access, workspace) {
         if (warmClosing) await warmClosing;
         if (poisoned) throw new Error('The previous runtime could not shut down. Restart the backend before another task.');
         clearTimeout(warmTimer);
@@ -99,23 +146,28 @@ function createHarnessService({
         if (!host) return null;
         if (host.fingerprint === fingerprint && !host.transport.closed &&
             host.transport.child.exitCode === null && host.transport.child.signalCode === null) return host;
+        const reason = host.access !== access ? 'console access changed'
+            : host.workspace !== workspace ? 'conversation workspace changed' : 'model or tool settings changed';
+        if (!host.transport.closed) event('status', 'Reloading automation engine because ' + reason + '.');
         try { await closeRuntime(host); }
         catch (error) { poisoned = true; throw error; }
         return null;
     }
 
+    function releaseWarmRuntime(host) {
+        if (warmRuntime !== host) return;
+        clearTimeout(warmTimer);
+        warmRuntime = null;
+        warmClosing = closeRuntime(host).catch(() => { poisoned = true; })
+            .finally(() => { warmClosing = null; });
+    }
+
     function keepRuntime(host) {
+        // The closed task session and its detached bridge leave only the engine.
         warmRuntime = host;
-        // Retain one chat engine for the configured idle duration after a reply.
-        // Its session is closed and bridge detached; cancellation always shuts it down.
         const duration = warmDuration();
         if (duration < 0) return;
-        warmTimer = setTimeout(() => {
-            if (warmRuntime !== host) return;
-            warmRuntime = null;
-            warmClosing = closeRuntime(host).catch(() => { poisoned = true; })
-                .finally(() => { warmClosing = null; });
-        }, duration);
+        warmTimer = setTimeout(() => releaseWarmRuntime(host), duration);
         warmTimer.unref?.();
     }
 
@@ -128,15 +180,20 @@ function createHarnessService({
         const deny = params.options?.find(option => option.kind === 'reject_once')?.optionId;
         // A prompt must identify the exact, complete command. Unknown/stale calls fail closed.
         if (typeof command !== 'string' || !command || !details || details.length > 16000 || !allow) return deny || null;
-        const key = crypto.createHash('sha256').update(JSON.stringify([task.workspace, call.kind || 'execute'])).digest('hex');
+        const key = crypto.createHash('sha256').update(JSON.stringify([task.access.mode, task.workspace,
+            task.additionalWritableRoots, call.kind || 'execute'])).digest('hex');
         if (permissions.has(key)) return allow;
         // A configured policy grants without a prompt, so one setting replaces a
         // click on every command and keeps working after a restart.
-        if (require('./settings').validate(getSettings().automation).consoleCommands === 'allow') {
+        const fullAccess = task.access.mode === 'full';
+        const label = fullAccess ? 'Console commands with Full access' : 'Console commands in this workspace';
+        const autoAllow = fullAccess ? !task.access.ask :
+            require('./settings').validate(getSettings().automation).consoleCommands === 'allow';
+        if (autoAllow) {
             permissions.set(key, { key, id: crypto.randomUUID(),
-                command: 'Console commands in this workspace', workspace: task.workspace,
+                command: label, workspace: task.workspace,
                 conversationId: task.conversationId || null, source: 'setting' });
-            event('approval', 'Console commands allowed by the automation setting for this workspace.');
+            event('approval', label + ' allowed by your settings.');
             return allow;
         }
         const id = crypto.randomUUID();
@@ -146,10 +203,10 @@ function createHarnessService({
                 clearTimeout(timer);
                 pending.delete(id);
                 if (allowed && scope === 'session') permissions.set(key, { key, id: crypto.randomUUID(),
-                    command: 'Console commands in this workspace', workspace: task.workspace,
+                    command: label, workspace: task.workspace,
                     conversationId: task.conversationId || null });
                 if (!task.cancelled) task.status = pending.size ? 'approval' : 'running';
-                event('approval', allowed ? (scope === 'session' ? 'Console commands allowed for this workspace session.' : 'Command approved once.') : 'Command rejected or approval expired.');
+                event('approval', allowed ? (scope === 'session' ? label + ' allowed for this session.' : 'Command approved once.') : 'Command rejected or approval expired.');
                 emitApproval();
                 resolve(allowed ? allow : deny || null);
             };
@@ -179,6 +236,7 @@ function createHarnessService({
             task.calls.set(item.toolCallId, { ...task.calls.get(item.toolCallId), ...item });
             const result = (item.content || []).map(block => block.content?.text || '').filter(Boolean).join('\n');
             event('tool', `${item.status || 'updated'}: ${result || item.title || 'Tool call'}`);
+            refreshConsoleState();
             if (['completed', 'failed'].includes(item.status) && task.calls.get(item.toolCallId)?.kind === 'execute') {
                 const outcome = shellOutcome(result, item.status);
                 if (outcome.diagnostic) event('console', outcome.error);
@@ -188,7 +246,7 @@ function createHarnessService({
     }
 
     async function execute(config, appearance, timeoutMs) {
-        let gateway, host, retainRuntime = false, modelRequests = 0, modelAttempted = false;
+        let gateway, host, sessionClosed = false, modelRequests = 0, modelAttempted = false;
         const controller = new AbortController();
         task.controller = controller;
         const options = task.options || {};
@@ -202,34 +260,50 @@ function createHarnessService({
         }, timeoutMs);
         try {
             const workspace = safeDirectory(task.workspace);
-            const home = safeDirectory(path.join(root, 'home'));
+            const runtimeHome = safeDirectory(runtimeLocation(root));
+            const home = safeDirectory(path.join(runtimeHome, 'home'));
+            const fullAccess = task.access.mode === 'full';
+            const grantsDirectory = fullAccess ? undefined : safeDirectory(path.join(runtimeHome, 'external-grants'));
+            const additionalWritableRoots = task.additionalWritableRoots;
+            for (const directory of additionalWritableRoots) {
+                if (contains(directory, runtimeHome) || (accessFile && contains(directory, path.dirname(accessFile))))
+                    throw new Error('An extra writable root cannot contain the private runtime/security records. Choose a project subfolder.');
+            }
+            options.onSandboxPolicy?.({ workspace, additionalWritableRoots, consoleAccess: task.access.mode });
             event('status', 'Checking model context capacity...');
             const contextWindow = await resolveContextWindow(config, controller.signal);
             task.contextWindow = contextWindow;
             if (task.cancelled) return;
             // A process may be reused only with identical workspace, tools and model
             // configuration. Every turn still gets a fresh session and gateway.
-            const fingerprint = crypto.createHash('sha256').update(JSON.stringify({ workspace,
+            const fingerprint = crypto.createHash('sha256').update(JSON.stringify({ workspace, additionalWritableRoots, mode: task.access.mode,
                 chat: !!options.chat, contextWindow, tools: options.definitions,
                 endpoint: config.AI_API_URL, model: config.MODEL_NAME,
                 credential: config.API_KEY, certificate: config.CA_CERT_PATH })).digest('hex');
-            host = await takeRuntime(fingerprint);
+            host = await takeRuntime(fingerprint, task.access.mode, workspace);
             const reused = !!host;
             event('status', reused ? 'Reusing automation engine...' : 'Starting automation engine...');
             if (!host) {
                 const key = crypto.randomBytes(32).toString('hex');
-                host = { key, fingerprint, bridge: await createRuntimeBridge(key) };
+                host = { key, fingerprint, workspace, access: task.access.mode, bridge: await createRuntimeBridge(key) };
+                if (!fullAccess) {
+                    const statusDirectory = safeDirectory(path.join(home, 'companion-console'));
+                    host.consoleStatusFile = path.join(statusDirectory, crypto.randomUUID() + '.json');
+                }
             }
+            task.host = host;
+            refreshConsoleState(host);
             const key = host.key;
             gateway = await gatewayFactory({ config, key, signal: controller.signal,
                 contextWindow,
                 onContext: count => event('context', `Using recent history; ${count} older messages remain saved.`),
                 outfits: () => outfits({}, { ...config, nativeAppearance: appearance }),
                 tools: options.definitions, callTool: options.callTool,
-                prepareRequest: options.prepareRequest, onDelta: options.onDelta,
+                prepareRequest: options.prepareRequest, onDelta: options.onDelta, onAnswerFailure: options.onAnswerFailure,
                 onAssistant: options.onAssistant,
                 onModelAttempt: () => { modelAttempted = true; },
                 onRequest: count => {
+                    refreshConsoleState(host);
                     modelRequests = count;
                     event('model', `Model request ${count} of ${config.automation?.maxModelRequests || 24}.`);
                     options.onEvent?.({ type: 'reply_start' });
@@ -240,11 +314,15 @@ function createHarnessService({
                 const patch = path.join(root, 'profile.json');
                 const schemas = path.join(root, 'tools.json');
                 if (options.chat) fs.writeFileSync(schemas, JSON.stringify(options.definitions));
-                fs.writeFileSync(patch, JSON.stringify(profile({ workspace, bridgeUrl: host.bridge.url, chat: !!options.chat, contextWindow }), null, 2));
+                fs.writeFileSync(patch, JSON.stringify(profile({ workspace, additionalWritableRoots,
+                    bridgeUrl: host.bridge.url, chat: !!options.chat, contextWindow, fullAccess }), null, 2));
                 const child = spawnRuntime(childEnvironment({ home, bridgeUrl: host.bridge.url, bridgeKey: key,
-                    chat: !!options.chat, schemas }), workspace, patch);
+                    chat: !!options.chat, schemas, runtimeRoot, consoleStatusFile: host.consoleStatusFile, grantsDirectory, fullAccess }), workspace, patch);
                 host.transport = new HarnessTransport(child, { onUpdate: update, onPermission: approval });
+                const launched = host;
+                child.once('exit', () => releaseWarmRuntime(launched));
                 transport = host.transport;
+                await require('../serverOwnership').trackChild(child);
                 await transport.request('initialize', { protocolVersion: 1,
                     clientCapabilities: {}, clientInfo: { name: 'desktop-companion', version: '1' } }, 90000);
                 event('status', 'Loading companion tools...');
@@ -288,8 +366,7 @@ function createHarnessService({
                 event('status', task.status === 'done' ? 'Task complete.' : task.error);
             }
             await transport.request('session/close', { sessionId: task.sessionId }, 10000);
-            retainRuntime = !!options.chat && task.status === 'done' && !task.cancelled && warmDuration() !== 0 &&
-                require('./settings').validate(getSettings().automation).enabled;
+            sessionClosed = true;
         } catch (error) {
             if (!task.cancelled) {
                 task.status = 'error';
@@ -304,22 +381,42 @@ function createHarnessService({
             host?.bridge.detach();
             if (gateway) await gateway.close();
             await options.beforeSettle?.();
+            if (task.cancelled && !sessionClosed && task.sessionId && transport && !transport.closing && !transport.closed) {
+                // The ACP close acknowledgement follows task drain and disposal.
+                // An uncertain or timed-out teardown always closes the process.
+                try {
+                    await transport.request('session/close', { sessionId: task.sessionId }, cancelGraceMs);
+                    sessionClosed = true;
+                } catch { /* The transport shutdown below is the fallback. */ }
+            }
+            clearTimeout(task.cancelTimer);
+            const retainRuntime = sessionClosed && !transport?.closing && !transport?.closed &&
+                (task.status === 'done' || task.cancelled) && !task.error && warmDuration() !== 0 &&
+                task.access.mode === consoleAccess().mode && require('./settings').validate(getSettings().automation).enabled;
             if (host) {
-                if (retainRuntime && !task.cancelled) keepRuntime(host);
+                if (retainRuntime) keepRuntime(host);
                 else try { await closeRuntime(host); }
                 catch (error) { poisoned = true; task.error = error.message; }
             }
             transport = null;
             if (task.cancelled) task.status = task.error ? 'error' : 'cancelled';
             task.settled = true;
+            getLogs().event('Harness', 'Task ' + task.status + (task.error ? ': ' + task.error : ''), task.id);
+            getLogs().finish('Harness', task.id);
             task.updatedAt = new Date().toISOString();
         }
     }
 
     function start(body, options = {}) {
+        const access = consoleAccess();
+        if (access.mode === 'workspace') folderService?.assertIdle();
         if (poisoned) bad('The previous runtime could not shut down. Restart the backend before another task.', 409);
         if (busy() || (task && !task.settled)) bad('An automation task is still running or shutting down.', 409);
         if (!runtimeAvailable()) bad('Install the optional pinned Harness runtime first.', 503);
+        if (!nodeCompatible()) {
+            const message = `Harness ${VERSION} needs Node.js 24.9.0 or newer; this backend uses ${process.versions.node} at ${process.execPath} (PID ${process.pid}). FNM's terminal selection may differ. Restart the backend with the intended Node executable. Logs: ${getLogs().root}`;
+            getLogs().event('Harness', message);bad(message, 503);
+        }
         if (typeof body.prompt !== 'string' || !body.prompt.trim() || body.prompt.length > 12000)
             bad('Enter a task of 1–12000 characters.');
         const minutes = body.timeoutMinutes ?? 10;
@@ -327,12 +424,20 @@ function createHarnessService({
         const config = options.config || getSettings();
         if (!config.AI_API_URL || !config.MODEL_NAME) bad('Configure an AI provider and model first.');
         const appearance = nativeAppearance(body.nativeAppearance);
+        // This operator-owned file survives generated profiles and is re-read
+        // for every turn. Its root set also binds warm engines and approvals.
+        const configuredRoots = access.mode === 'full' ? [] : loadWritableRoots(safeDirectory(root));
+        const additionalWritableRoots = access.mode === 'full' ? [] :
+            folderService ? folderService.allowedRoots(configuredRoots) : configuredRoots;
+        const policy = JSON.stringify([access, additionalWritableRoots]);
+        if (previousPolicy !== policy) permissions.clear();
+        previousPolicy = policy;
         const now = new Date();
         task = { id: crypto.randomUUID(), prompt: body.prompt.trim(), status: 'starting',
             startedAt: now.toISOString(), updatedAt: now.toISOString(),
             deadline: new Date(now.getTime() + minutes * 60000).toISOString(),
             output: '', error: '', events: [], calls: new Map(), cancelled: false, settled: false,
-            workspace: options.workspace || prepareWorkspace(root, undefined, safeDirectory),
+            workspace: options.workspace || prepareWorkspace(root, undefined, safeDirectory), additionalWritableRoots, access,
             conversationId: options.config?.conversationId, options };
         event('status', 'Starting automation...');
         task.completion = execute(config, appearance, minutes * 60000);
@@ -363,10 +468,18 @@ function createHarnessService({
             task.status = 'cancelling';
             event('status', 'Stopping task and its owned runtime.');
             for (const item of [...pending.values()]) item.settle(false);
-            if (task.sessionId) transport?.notify('session/cancel', { sessionId: task.sessionId });
+            const stopping = task;
+            const activeTransport = transport;
             task.controller?.abort();
-            // Also unblock startup/permission waits; ACP cancellation alone cannot stop a stalled handshake.
-            if (transport) void transport.close().catch(() => {});
+            if (activeTransport && task.sessionId) {
+                activeTransport.notify('session/cancel', { sessionId: task.sessionId });
+                // Give a running turn a bounded opportunity to settle so the
+                // next turn can reuse the engine. Startup has no session to drain.
+                task.cancelTimer = setTimeout(() => {
+                    if (task === stopping && !stopping.settled)
+                        void activeTransport.close().catch(() => {});
+                }, cancelGraceMs);
+            } else if (activeTransport) void activeTransport.close().catch(() => {});
         }
         return snapshot();
     }
@@ -391,12 +504,12 @@ function createHarnessService({
     function configurationChanged() {
         clearTimeout(warmTimer);
         const host = warmRuntime;
-        if (host && require('./settings').validate(getSettings().automation).enabled && warmDuration() !== 0)
+        const access = consoleAccess();
+        if (task && JSON.stringify(access) !== JSON.stringify(task.access)) permissions.clear();
+        if (host && host.access === access.mode &&
+            require('./settings').validate(getSettings().automation).enabled && warmDuration() !== 0)
             keepRuntime(host);
-        else if (host) {
-            warmRuntime = null;
-            warmClosing = closeRuntime(host).catch(() => { poisoned = true; }).finally(() => { warmClosing = null; });
-        }
+        else if (host) releaseWarmRuntime(host);
         return snapshot();
     }
 
@@ -410,9 +523,10 @@ function createHarnessService({
         if (warmClosing) await warmClosing;
     }
 
-    return { snapshot, start, runChat, cancel, decide, close, revokePermission, configurationChanged };
+    async function pauseForFolderChange() { await close();permissions.clear(); }
+    return { snapshot, start, runChat, cancel, decide, close, revokePermission, configurationChanged, pauseForFolderChange, consoleAccess };
 }
 
 let sharedService;
 function getHarnessService() { return sharedService ||= createHarnessService(); }
-module.exports = { createHarnessService, getHarnessService, safeDirectory, VERSION };
+module.exports = { createHarnessService, getHarnessService, safeDirectory, VERSION, nodeCompatible };

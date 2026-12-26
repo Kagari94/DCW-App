@@ -20,7 +20,7 @@ rather.
   stocks through Yahoo Finance, with configurable checks, saved holdings, price/news
   alerts, companion explanations and optional voice. See [Stock monitoring](dev-tools/notes/dev-tools\\notes\\dev-tools\notes\STOCKS.md).
 - **Voice in, voice out** — speech-to-text via Whisper, text-to-speech via
-  Kokoro / Pocket TTS, streamed sentence-by-sentence so playback starts
+  Pocket TTS, streamed sentence-by-sentence so playback starts
   before the whole reply has finished
 - **Provider-agnostic LLM** — LM Studio locally, or OpenAI / any
   OpenAI-compatible cloud endpoint, switchable from Settings
@@ -43,12 +43,12 @@ rather.
 - **Backend:** Node.js + Express
 - **LLM inference:** LM Studio (local) or any OpenAI-compatible API
 - **3D:** Three.js + `@pixiv/three-vrm`
-- **Voice:** Whisper (speech-to-text), Kokoro / Pocket TTS (text-to-speech)
+- **Voice:** Whisper (speech-to-text), Pocket TTS (text-to-speech)
 - **Memory:** SQLite (via Node's built-in `node:sqlite`) with FTS5 text search
 
 ## Getting started
 
-Use Node 22.13+ (the memory database uses `node:sqlite`). From the repository root:
+Use Node 24.9+ (the automation Harness requires it; the memory database uses `node:sqlite`). From the repository root:
 
 ```sh
 npm install
@@ -65,7 +65,8 @@ Open Companion (👕) from the chat bar; its Model tab's **+** card creates a
 companion from an uploaded or existing VRM. Personal models and saved data are ignored by Git.
 See [Companions](dev-tools/notes/dev-tools\\notes\\dev-tools\notes\CHARACTERS.md) for the folder layout and character settings.
 
-The backend listens on port 3000. The client probes HTTPS port 3443 first,
+The backend listens on `127.0.0.1:3000` (set `HOST=0.0.0.0` to expose it on
+the network). The client probes HTTPS port 3443 first,
 then permits HTTP port 3000 only when the page itself uses HTTP. For remote
 microphone/camera access, serve the frontend over HTTPS and configure a trusted
 HTTPS reverse proxy (such as Caddy) on backend port 3443. No proxy is bundled.
@@ -121,7 +122,7 @@ Local implementation plans and validation notes are kept in `plans/` (not includ
   not a drop-in; would need dedicated work.
 - **DuckDuckGo web search is a last-resort fallback only** — it actively
   resets connections for automated traffic. SearXNG (self-hosted) is the
-  recommended default; Brave is a paid-key alternative.
+  recommended default, with DuckDuckGo also available.
 - **Screen sharing needs a manual click to start** — a hard browser
   security rule, not a bug. Once started, follow-up frame grabs don't need
   another click, but the very first one always will.

@@ -4,6 +4,7 @@
 // ============================================
 const fs = require('fs');
 const path = require('path');
+const { resolveAttachment, historicalStoredName } = require('./chatAttachments');
 const { PDFParse } = require('pdf-parse');
 const mammoth = require('mammoth');
 const sharp = require('sharp');
@@ -84,14 +85,20 @@ async function attachmentToContentPart(attachment) {
 // text block alongside the user's typed message; images become separate
 // image_url blocks alongside it. Messages without attachments pass through
 // by reference, unchanged.
-async function expandMessageWithAttachments(message) {
+async function expandMessageWithAttachments(message, conversationId) {
     if (!message.attachments || message.attachments.length === 0) return message;
 
     const textParts = [message.content || ''];
     const imageParts = [];
 
     for (const attachment of message.attachments) {
-        const part = await attachmentToContentPart(attachment);
+        let owned;
+        try { owned = await resolveAttachment(conversationId, historicalStoredName(attachment)); }
+        catch {
+            textParts.push('\n\n[An earlier attachment is unavailable in this conversation.]');
+            continue;
+        }
+        const part = await attachmentToContentPart(owned);
         if (part.type === 'text') {
             textParts.push(part.text);
         } else {
@@ -112,10 +119,10 @@ async function expandMessageWithAttachments(message) {
 // attachments gets expanded to full multimodal content; everything else is
 // untouched. The caller's original array (and its lean, path-only persisted
 // form) is never mutated.
-async function buildExpandedMessages(messages) {
+async function buildExpandedMessages(messages, conversationId) {
     const expanded = [];
     for (const message of messages) {
-        expanded.push(await expandMessageWithAttachments(message));
+        expanded.push(await expandMessageWithAttachments(message, conversationId));
     }
     return expanded;
 }

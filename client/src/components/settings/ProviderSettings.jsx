@@ -20,9 +20,10 @@ export default function ProviderSettings({ settings, saveSetting }) {
         const cfg = providersObj[providerId] || {};
         const params = new URLSearchParams({ provider: providerId });
         if (cfg.baseUrl) params.set('baseUrl', cfg.baseUrl);
-        if (cfg.apiKey) params.set('apiKey', cfg.apiKey);
+        // Sent as a header, not a query parameter, so the key never lands in URLs or logs.
+        const headers = cfg.apiKey ? { 'X-Provider-Api-Key': cfg.apiKey } : {};
 
-        apiJson(`/api/models?${params}`)
+        apiJson(`/api/models?${params}`, { headers })
             .then(data => {
                 setLlmModelOptions(data.models || []);
                 setLlmModelsError(data.error || null);
@@ -117,12 +118,22 @@ export default function ProviderSettings({ settings, saveSetting }) {
                         {llmDraftProvider !== 'lmstudio' && (
                             <>
                                 <label className="settings-label settings-label-spaced">API Key</label>
+                                {/* The server never sends saved keys back; empty keeps the saved one. */}
                                 <input
                                     type="password"
                                     value={draftCfg.apiKey || ''}
                                     onChange={(e) => updateDraftField(llmDraftProvider, 'apiKey', e.target.value)}
+                                    placeholder={draftCfg.apiKeySet && !draftCfg.apiKeyClear
+                                        ? 'Saved key kept. Type to replace it.' : ''}
                                     className="settings-select"
                                 />
+                                {draftCfg.apiKeySet && !draftCfg.apiKey && (
+                                    <button type="button" onClick={() => {
+                                        updateDraftField(llmDraftProvider, 'apiKeyClear', !draftCfg.apiKeyClear);
+                                    }}>
+                                        {draftCfg.apiKeyClear ? 'Keep saved key' : 'Remove saved key on Apply'}
+                                    </button>
+                                )}
                             </>
                         )}
 

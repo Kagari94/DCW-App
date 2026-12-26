@@ -37,7 +37,7 @@ test('outbound greetings retain companion context without tool schemas; requests
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     t.after(() => new Promise(resolve => server.close(resolve)));
     const config = { AI_API_URL: `http://127.0.0.1:${server.address().port}/v1/chat/completions`, MODEL_NAME: 'fixture',
-        memoryContext: 'Known user: Alex' };
+        memoryContext: 'Known user: Alex', automation: { contextWindow: 131072 } };
     const messages = [{ role: 'system', content: 'You are a warm companion. Start with an expression tag.' },
         { role: 'user', content: 'Hello!' }];
     const original = structuredClone(messages);

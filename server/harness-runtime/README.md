@@ -40,7 +40,9 @@ match what the provider actually loaded.
   enter the actual provider context. Raw reasoning is retained separately from
   the public answer and never spoken.
 - Answer text streams to Chat and the existing TTS pipeline. Tool activity appears
-  in the status line; a new model step resets the intermediate answer draft.
+  in the status line; a new model step preserves nonempty public progress as an
+  earlier bubble, then starts a fresh answer draft. Empty tool-only steps do not
+  add blank bubbles. Private reasoning stays separate.
 - Native tools, connected MCP tools, skills and native character outfits use the
   same handlers and configuration as classic chat. Their existing file/screen/MCP
   access policies still apply. Harness's shell sandbox does not wrap those handlers.
@@ -62,8 +64,11 @@ not implemented. One runtime runs at a time. Startup on this laptop takes roughl
 3?9 seconds warm and can take longer cold.
 
 The optional runtime uses Harness's Windows workspace-write PowerShell sandbox.
-Every shell command, including reads, requires an audited one-shot approval; it
-expires after two minutes and cannot be reused. Escalation and unregistered tools
+Console commands follow the app's Ask/Allow/Deny policy. Ask offers exact one-shot
+or workspace-session permission, with a two-minute prompt expiry; Allow persists
+through settings. Extra writable roots clear session grants when the list changes.
+See [WRITABLE_ROOTS.md](WRITABLE_ROOTS.md) for stable configuration and Windows limits.
+Escalation and unregistered tools
 are denied. Windows reads/network are not isolated, and hardlinks can alias files.
 This is not a VM for untrusted programs. Structured file tools additionally reject
 traversal, linked files/junctions and Windows special paths. Original tool schemas
@@ -90,13 +95,18 @@ why an install is needed before installing; do not install automatically from an
 AI tool. From this directory:
 
 ```powershell
-npm.cmd ci --ignore-scripts --no-audit --no-fund
+npm.cmd ci --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/
 ```
 
-Pinned: **@deepseek-ai/dsh0.2.1-rc.2** (upstream developer preview) and **ajv8.20.0**.
+Pinned: **@deepseek-ai/dsh0.2.2-rc.1** (upstream developer preview) and **ajv8.20.0**.
+Harness needs backend Node **24.9.0 or newer** (tested 24.10.0). See
+[WRITABLE_ROOTS.md](WRITABLE_ROOTS.md) for persistent extra folders, Windows
+confinement support, installation and revocation. Generated profile.json is not
+the permanent settings file.
 The published dependency graph includes Web packages; only the ACP profile runs.
 The existing PowerShell5.1 fallback needs no extra shell. Installed size here is
-about703MiB, once per backend. To remove, first disable Automation and stop tasks,
+about747MiB, once per backend (about44MiB more than0.2.1-rc.2). To remove,
+first disable Automation and stop tasks,
 then remove only this directory's node_modules; keep its manifest/lockfile. Do not
 remove backend node_modules, generated downloads or user workspace files.
 

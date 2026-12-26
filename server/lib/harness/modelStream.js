@@ -1,28 +1,34 @@
 const { StringDecoder } = require('node:string_decoder');
-const { appendReasoning } = require('../openRouterTuning');
+const publicAnswer = require('../publicAnswer');
 const { modelOutputState, InvalidModelOutputError } = require('../modelOutput');
 
 // Observe the provider SSE without changing the bytes delivered to Harness.
 // Only public answer text is streamed to chat/TTS; reasoning remains replay data.
-function modelStream({ delta = () => {}, complete = () => {} } = {}) {
+function modelStream({ delta = () => {}, complete = () => {}, requireExpression = false, secret = '' } = {}) {
     const decoder = new StringDecoder('utf8');
-    let buffer = '', content = '', published = 0;
-    const calls = new Map(), reasoning = [];
+    let buffer = '', content = '', published = 0, finishReason = '';
+    const calls = new Map(), reasoning = { details: [] };
     function line(value) {
         if (!value.trim().startsWith('data:')) return;
         const data = value.trim().slice(5).trim();
         if (!data || data === '[DONE]') return;
         let event;
         try { event = JSON.parse(data); } catch { return; }
+        if (event.error) {
+            let message = String(event.error.message || 'The model provider reported a stream error.').slice(0, 4000);
+            if (secret) message = message.replaceAll(secret, '[redacted]');throw Error(message);
+        }
+        finishReason = event.choices?.[0]?.finish_reason || finishReason;
         const part = event.choices?.[0]?.delta;
         if (!part) return;
-        appendReasoning(reasoning, part.reasoning_details);
-        if (typeof part.content === 'string') {
-            content += part.content;
+        publicAnswer.collectReasoning(reasoning, part);
+        const publicText = publicAnswer.answerDelta(part);
+        if (publicText) {
+            content += publicText;
             if (content.length > 512000) throw new Error('Model answer exceeded the chat size limit.');
             const state = modelOutputState(content);
             if (state === 'invalid') throw new InvalidModelOutputError();
-            if (state === 'valid') { delta(content.slice(published)); published = content.length; }
+            if (state === 'valid' && (!requireExpression || publicAnswer.tagged(content))) { delta(content.slice(published)); published = content.length; }
         }
         for (const item of part.tool_calls || []) {
             const call = calls.get(item.index ?? 0) || { type: 'function', id: '', function: { name: '', arguments: '' } };
@@ -42,10 +48,15 @@ function modelStream({ delta = () => {}, complete = () => {} } = {}) {
         finish() {
             buffer += decoder.end();
             if (buffer.trim()) line(buffer);
-            if (content.length > published) delta(content.slice(published));
+            const replay = publicAnswer.reasoningFields(reasoning);
+            if (finishReason === 'length' && (calls.size || !content || requireExpression))
+                throw new publicAnswer.IncompleteAnswerError('The model reached its output limit before finishing the answer. Increase the output limit or reduce thinking.');
+            publicAnswer.validateAnswer(content, [...calls.values()], requireExpression, replay);
+            if (modelOutputState(content) === 'invalid') throw new InvalidModelOutputError();
+            if (content.length > published && modelOutputState(content) === 'valid' && (!requireExpression || publicAnswer.tagged(content))) delta(content.slice(published));
             complete({ role: 'assistant', content: content || null,
                 ...(calls.size ? { tool_calls: [...calls.values()] } : {}),
-                ...(reasoning.length ? { reasoning_details: reasoning } : {}) });
+                ...replay });
         },
     };
 }
